@@ -1,0 +1,30 @@
+{
+  "name": "moshi-yanwu",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "墨石演武 — 网页版 2.5D 上帝视角冷兵器格斗游戏",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node scripts/e2e.mjs",
+    "test:e2e:online": "node scripts/e2e-online.mjs",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "peerjs": "^1.5.5",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.187.0",
+    "playwright-core": "^1.66.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

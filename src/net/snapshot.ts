@@ -1,0 +1,129 @@
+import type {
+  AttackState,
+  BleedStack,
+  DodgeState,
+  Fighter,
+  MatchState,
+  Pickup,
+  Projectile,
+  RopeZoneState,
+  SimEvent,
+} from '../game/types';
+import { WEAPON_DEFS, type AttackDef } from '../game/weapons';
+import type { Sim } from '../game/sim';
+
+interface AttackSnapshot {
+  defId: string;
+  elapsed: number;
+  dirX: number;
+  dirZ: number;
+  swingEmitted: boolean;
+  isSpecial: boolean;
+}
+
+export type FighterSnapshot = Omit<Fighter, 'attack' | 'dodge' | 'ropeZone' | 'bleedStacks'> & {
+  attack: AttackSnapshot | null;
+  dodge: DodgeState | null;
+  ropeZone: RopeZoneState | null;
+  bleedStacks: BleedStack[];
+};
+
+export type ProjectileSnapshot = Omit<Projectile, 'hitIds'>;
+
+export interface NetSnapshot {
+  state: MatchState;
+  fighters: FighterSnapshot[];
+  projectiles: ProjectileSnapshot[];
+  pickups: Pickup[];
+  events: SimEvent[];
+}
+
+const ATTACK_DEFS = new Map<string, AttackDef>();
+for (const def of Object.values(WEAPON_DEFS)) {
+  ATTACK_DEFS.set(def.melee.id, def.melee);
+  if (def.special) ATTACK_DEFS.set(def.special.id, def.special);
+}
+
+/** Host -> guest state. Everything except transient event effects is included. */
+export function createNetSnapshot(sim: Sim, events: SimEvent[] = []): NetSnapshot {
+  const state = sim.state;
+  return {
+    state: {
+      ...state,
+      wins: [state.wins[0], state.wins[1]],
+      config: state.config ? { ...state.config } : null,
+    },
+    fighters: sim.fighters.map((fighter) => {
+      const { attack, dodge, ropeZone, bleedStacks, ...rest } = fighter;
+      return {
+        ...rest,
+        attack: attack
+          ? {
+              defId: attack.def.id,
+              elapsed: attack.elapsed,
+              dirX: attack.dirX,
+              dirZ: attack.dirZ,
+              swingEmitted: attack.swingEmitted,
+              isSpecial: attack.isSpecial,
+            }
+          : null,
+        dodge: dodge ? { ...dodge } : null,
+        ropeZone: ropeZone ? { ...ropeZone } : null,
+        bleedStacks: bleedStacks.map((stack) => ({ ...stack })),
+      };
+    }),
+    projectiles: sim.projectiles.map((projectile) => {
+      const { hitIds, ...rest } = projectile;
+      void hitIds;
+      return {
+        ...rest,
+        shield: rest.shield ? { ...rest.shield } : null,
+      };
+    }),
+    pickups: sim.pickups.map((pickup) => ({ ...pickup })),
+    events: events.map((event) => ({ ...event })),
+  };
+}
+
+/** Restore a host snapshot into the guest's mirror simulation. */
+export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
+  const state = snapshot.state;
+  sim.state = {
+    ...state,
+    wins: [state.wins[0], state.wins[1]],
+    config: state.config ? { ...state.config } : null,
+  };
+
+  for (const saved of snapshot.fighters) {
+    if (saved.index !== 0 && saved.index !== 1) continue;
+    const fighter = sim.fighters[saved.index];
+    const { attack, dodge, ropeZone, bleedStacks, ...rest } = saved;
+    Object.assign(fighter, rest);
+
+    const attackDef = attack ? ATTACK_DEFS.get(attack.defId) : undefined;
+    const restoredAttack: AttackState | null =
+      attack && attackDef
+        ? {
+            def: attackDef,
+            elapsed: attack.elapsed,
+            dirX: attack.dirX,
+            dirZ: attack.dirZ,
+            hitIds: new Set<number>(),
+            swingEmitted: attack.swingEmitted,
+            isSpecial: attack.isSpecial,
+          }
+        : null;
+    fighter.attack = restoredAttack;
+    fighter.dodge = dodge ? { ...dodge } : null;
+    fighter.ropeZone = ropeZone ? { ...ropeZone } : null;
+    fighter.bleedStacks = bleedStacks.map((stack) => ({ ...stack }));
+  }
+
+  sim.projectiles = snapshot.projectiles.map((projectile) => ({
+    ...projectile,
+    hitIds: new Set<number>(),
+    shield: projectile.shield ? { ...projectile.shield } : null,
+  }));
+  sim.pickups = snapshot.pickups.map((pickup) => ({ ...pickup }));
+  sim.events = [];
+}
