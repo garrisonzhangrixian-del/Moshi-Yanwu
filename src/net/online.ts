@@ -3,6 +3,9 @@ import type { DataConnection } from 'peerjs';
 import type { FighterControl } from '../game/types';
 import { WEAPON_ORDER, type WeaponId } from '../game/weapons';
 import type { NetSnapshot } from './snapshot';
+import { describeRoute, getIceConfig, prefetchIceServers } from './ice';
+
+prefetchIceServers();
 
 export interface OnlineLoadout {
   weapon: WeaponId;
@@ -140,6 +143,7 @@ function sanitizeControl(value: unknown): FighterControl | null {
     dodgePressed: bool(record.dodgePressed),
     interactPressed: bool(record.interactPressed),
     pullPressed: bool(record.pullPressed),
+    selectAttackMode: Math.max(-1, Math.min(2, Math.round(finite(record.selectAttackMode, -1)))),
   };
 }
 
@@ -157,7 +161,7 @@ function peerErrorMessage(type: string | undefined): string {
     case 'socket-closed':
       return '公共信令服务器连接失败，请检查网络后重试。';
     case 'webrtc':
-      return '浏览器之间的直连建立失败，请重试。';
+      return '浏览器之间的直连建立失败。跨网络联机需要 TURN 中继（见 CONFIG.md「联机与 TURN」）。';
     default:
       return '联机发生错误，请稍后重试。';
   }
@@ -229,7 +233,7 @@ export class OnlineSession {
 
     let peer: Peer;
     try {
-      peer = new Peer({ debug: 0 });
+      peer = new Peer({ debug: 0, config: getIceConfig() });
     } catch {
       this.role = 'none';
       this.events.onError(peerErrorMessage('browser-incompatible'));
@@ -320,7 +324,7 @@ export class OnlineSession {
 
     let peer: Peer;
     try {
-      peer = new Peer(roomPeerId(code), { debug: 0 });
+      peer = new Peer(roomPeerId(code), { debug: 0, config: getIceConfig() });
     } catch {
       this.role = 'none';
       this.events.onError(peerErrorMessage('browser-incompatible'));
@@ -358,6 +362,7 @@ export class OnlineSession {
     }
     this.conn = conn;
     conn.on('open', () => {
+      void this.logRoute(conn);
       // The guest announces itself with a join message as soon as it opens.
     });
     conn.on('data', (data) => {
@@ -424,7 +429,10 @@ export class OnlineSession {
         this.failSession('无法发送加入请求，请重试。');
       }
     };
-    conn.on('open', announce);
+    conn.on('open', () => {
+      void this.logRoute(conn);
+      announce();
+    });
     conn.on('data', (data) => {
       if (this.conn !== conn) return;
       this.handleGuestMessage(data);
@@ -542,12 +550,25 @@ export class OnlineSession {
     this.events.onError(peerErrorMessage(type));
   }
 
+  /** 当前连接实际走的路径（直连 / 中继），便于排查跨网络问题。 */
+  route: string | null = null;
+
+  private async logRoute(conn: DataConnection): Promise<void> {
+    // 稍等一下让 ICE 选定候选对。
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const route = await describeRoute((conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection);
+    if (route) {
+      this.route = route;
+      console.info('[moshi] 联机路径：', route);
+    }
+  }
+
   private startJoinTimer(): void {
     this.clearJoinTimer();
     this.joinTimer = setTimeout(() => {
       if (this.role !== 'guest' || this.inMatch || this.conn?.open) return;
-      this.failSession('连接超时，请检查房间码或网络后重试。');
-    }, 15000);
+      this.failSession('连接超时。请检查房间码；若双方不在同一网络，需要可用的 TURN 中继（见 CONFIG.md「联机与 TURN」）。');
+    }, 25000);
   }
 
   private clearJoinTimer(): void {

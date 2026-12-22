@@ -11,9 +11,11 @@ import type {
 } from '../game/types';
 import { WEAPON_DEFS, type AttackDef } from '../game/weapons';
 import type { Sim } from '../game/sim';
+import { exhaustedAttackDef } from '../game/combat';
 
 interface AttackSnapshot {
   defId: string;
+  exhausted: boolean;
   elapsed: number;
   dirX: number;
   dirZ: number;
@@ -60,6 +62,7 @@ export function createNetSnapshot(sim: Sim, events: SimEvent[] = []): NetSnapsho
         attack: attack
           ? {
               defId: attack.def.id,
+              exhausted: attack.exhausted,
               elapsed: attack.elapsed,
               dirX: attack.dirX,
               dirZ: attack.dirZ,
@@ -104,7 +107,8 @@ export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
     const restoredAttack: AttackState | null =
       attack && attackDef
         ? {
-            def: attackDef,
+            def: attack.exhausted ? exhaustedAttackDef(attackDef) : attackDef,
+            exhausted: attack.exhausted === true,
             elapsed: attack.elapsed,
             dirX: attack.dirX,
             dirZ: attack.dirZ,

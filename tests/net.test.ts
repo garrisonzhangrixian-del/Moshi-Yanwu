@@ -116,8 +116,8 @@ describe('online snapshot', () => {
     const host = activeSim({ opponentKnifeCount: 4 });
     host.fighters[0].shieldMode = 'ricochet';
     host.fighters[0].attackModeIndex = 1;
-    host.fighters[0].guardPoise = 42;
-    host.fighters[0].guardRegenDelay = 0.8;
+    host.fighters[0].guardPhase = 'active';
+    host.fighters[0].guardTimer = 0.8;
     host.fighters[0].ropeZone = {
       x: 2,
       z: -1,
@@ -151,8 +151,8 @@ describe('online snapshot', () => {
 
     expect(guest.fighters[0].shieldMode).toBe('ricochet');
     expect(guest.fighters[0].attackModeIndex).toBe(1);
-    expect(guest.fighters[0].guardPoise).toBe(42);
-    expect(guest.fighters[0].guardRegenDelay).toBeCloseTo(0.8, 5);
+    expect(guest.fighters[0].guardPhase).toBe('active');
+    expect(guest.fighters[0].guardTimer).toBeCloseTo(0.8, 5);
     expect(guest.fighters[0].ropeZone).toEqual(host.fighters[0].ropeZone);
     expect(guest.fighters[1].dodge).toEqual(host.fighters[1].dodge);
     expect(guest.fighters[1].bleedStacks).toEqual(host.fighters[1].bleedStacks);

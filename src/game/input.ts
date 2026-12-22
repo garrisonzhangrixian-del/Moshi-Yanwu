@@ -1,5 +1,6 @@
 import { normalize2 } from './math';
 import { emptyControl, type FighterControl } from './types';
+import type { TouchControls } from '../touch';
 
 export type AimResolver = (clientX: number, clientY: number) => { x: number; z: number } | null;
 
@@ -17,6 +18,8 @@ export class InputManager {
   private pullPressed = false;
   private throwReleased = false;
   private enabled = false;
+  private touch: TouchControls | null = null;
+  private autoAim: (() => { x: number; z: number } | null) | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -30,6 +33,12 @@ export class InputManager {
     window.addEventListener('pointercancel', this.onPointerUp);
     this.canvas.addEventListener('pointerdown', this.onCanvasPointerDown);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
+  }
+
+  /** 接入触屏层；触屏下瞄准自动朝向对手。 */
+  attachTouch(touch: TouchControls, autoAim: () => { x: number; z: number } | null): void {
+    this.touch = touch;
+    this.autoAim = autoAim;
   }
 
   setEnabled(enabled: boolean): void {
@@ -64,6 +73,7 @@ export class InputManager {
 
   private onCanvasPointerDown = (e: PointerEvent): void => {
     if (!this.enabled || e.target !== this.canvas) return;
+    if (e.pointerType === 'touch') return; // 触屏由 TouchControls 处理
     this.mouseX = e.clientX;
     this.mouseY = e.clientY;
     this.hasPointer = true;
@@ -82,6 +92,7 @@ export class InputManager {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
     if (e.button === 0) this.attackHeld = false;
     if (e.button === 2) {
       if (this.throwHeld) this.throwReleased = true;
@@ -90,6 +101,7 @@ export class InputManager {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
     this.mouseX = e.clientX;
     this.mouseY = e.clientY;
     this.hasPointer = true;
@@ -153,6 +165,7 @@ export class InputManager {
     }
 
     let aim = this.hasPointer ? this.resolveAim(this.mouseX, this.mouseY) : null;
+    if (this.touch?.supported && !this.hasPointer) aim = this.autoAim?.() ?? null;
     if (!aim) aim = { x: fallbackAimX, z: fallbackAimZ };
     ctrl.aimX = aim.x;
     ctrl.aimZ = aim.z;
@@ -166,6 +179,23 @@ export class InputManager {
     ctrl.dodgePressed = this.dodgePressed;
     ctrl.interactPressed = this.interactPressed;
     ctrl.pullPressed = this.pullPressed;
+
+    if (this.enabled && this.touch) {
+      const t = this.touch.consume();
+      if (t.moveX !== 0 || t.moveZ !== 0) {
+        ctrl.moveX = t.moveX;
+        ctrl.moveZ = t.moveZ;
+      }
+      ctrl.attackHeld = ctrl.attackHeld || t.attackHeld;
+      ctrl.throwHeld = ctrl.throwHeld || t.throwHeld;
+      ctrl.throwReleased = ctrl.throwReleased || t.throwReleased;
+      ctrl.guardHeld = ctrl.guardHeld || t.guardHeld;
+      ctrl.dodgePressed = ctrl.dodgePressed || t.dodgePressed;
+      ctrl.pullPressed = ctrl.pullPressed || t.pullPressed;
+      ctrl.interactPressed = ctrl.interactPressed || t.interactPressed;
+      ctrl.specialPressed = ctrl.specialPressed || t.specialPressed;
+      ctrl.selectAttackMode = t.selectAttackMode;
+    }
 
     this.modePressed = false;
     this.specialPressed = false;

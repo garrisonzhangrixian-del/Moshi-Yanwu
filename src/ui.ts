@@ -1,3 +1,4 @@
+import { TUNING, isExhausted } from './game/tuning';
 import {
   WEAPON_DEFS,
   WEAPON_ORDER,
@@ -922,7 +923,8 @@ export class GameUI {
   private updatePanel(index: 0 | 1, f: Fighter): void {
     const accent = PLAYER_ACCENTS[index];
     const hp = clampNumber(f.hp, 0, f.maxHp);
-    const stamina = clampNumber(f.stamina, 0, 100);
+    const stamina = clampNumber(f.stamina, 0, TUNING.stamina.max);
+    const staminaPct = (stamina / TUNING.stamina.max) * 100;
     const hpFill = index === 0 ? this.hpFillP1 : this.hpFillP2;
     const hpNum = index === 0 ? this.hpNumP1 : this.hpNumP2;
     const staminaFill = index === 0 ? this.staminaFillP1 : this.staminaFillP2;
@@ -934,16 +936,13 @@ export class GameUI {
     hpFill.style.width = `${(hp / f.maxHp) * 100}%`;
     hpNum.textContent = `${Math.ceil(hp)}`;
     hpFill.parentElement?.classList.toggle('low', hp > 0 && hp <= 30);
-    staminaFill.style.width = `${stamina}%`;
-    staminaFill.parentElement?.classList.toggle('low', stamina < 35);
-    staminaFill.parentElement?.classList.toggle('empty', stamina < 1);
+    staminaFill.style.width = `${staminaPct}%`;
+    staminaFill.parentElement?.classList.toggle('low', stamina < TUNING.stamina.dodgeCost);
+    staminaFill.parentElement?.classList.toggle('empty', isExhausted(stamina));
 
-    const hasShield = f.weapon === 'shield';
-    poiseRow.classList.toggle('visible', hasShield);
-    if (hasShield) {
-      poiseFill.style.width = `${clampNumber(f.guardPoise, 0, 100)}%`;
-      poiseRow.classList.toggle('low', f.guardPoise <= 35);
-    }
+    // 盾势条已被统一的体力格挡取代；保留 DOM 但始终隐藏。
+    poiseRow.classList.remove('visible');
+    void poiseFill;
 
     const weaponKey = f.weapon;
     if (this.lastWeaponKey[index] !== weaponKey) {
@@ -1005,9 +1004,11 @@ export class GameUI {
     if (f.attack && f.attack.def.kind === 'lash' && attackPhase(f.attack.def, f.attack.elapsed) === 'recovery') {
       html += `<span class="chip chip-warn">收绳中</span>`;
     }
-    if (f.weapon === 'shield' && f.guardPoise <= 0) {
-      html += `<span class="chip chip-danger">破防</span>`;
+    if (isExhausted(f.stamina)) {
+      html += `<span class="chip chip-danger">力竭</span>`;
     }
+    if (f.guardPhase === 'startup') html += `<span class="chip chip-busy">举架中</span>`;
+    else if (f.guardPhase === 'active') html += `<span class="chip chip-mode">格挡</span>`;
     return html;
   }
 

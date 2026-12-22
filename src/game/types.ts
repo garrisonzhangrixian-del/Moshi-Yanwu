@@ -1,4 +1,5 @@
 import type { AttackDef, ThrowMode, WeaponId } from './weapons';
+import { TUNING } from './tuning';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
@@ -14,6 +15,8 @@ export interface FighterControl {
   throwHeld: boolean;
   throwReleased: boolean;
   guardHeld: boolean;
+  /** 触屏攻击方式选择：-1 不改变，0/1 = 近战招式序号。 */
+  selectAttackMode: number;
   dodgePressed: boolean;
   interactPressed: boolean;
   pullPressed: boolean;
@@ -31,6 +34,7 @@ export function emptyControl(): FighterControl {
     throwHeld: false,
     throwReleased: false,
     guardHeld: false,
+    selectAttackMode: -1,
     dodgePressed: false,
     interactPressed: false,
     pullPressed: false,
@@ -74,9 +78,13 @@ export interface Fighter {
   throwHeld: boolean;
   aimHeld: boolean;
   guardHeld: boolean;
+  /** 格挡是否正在生效（仅 guardPhase === 'active'）。 */
   guarding: boolean;
-  guardPoise: number;
-  guardRegenDelay: number;
+  guardPhase: GuardPhase;
+  /** 当前格挡阶段已经过的时间。 */
+  guardTimer: number;
+  /** 本次格挡启动阶段的总时长（力竭时更长）。 */
+  guardStartDur: number;
   blockFlash: number;
   ropeZone: RopeZoneState | null;
   ropeRetract: number;
@@ -91,8 +99,12 @@ export interface Fighter {
   bloodFlash: number;
 }
 
+export type GuardPhase = 'idle' | 'startup' | 'active' | 'release';
+
 export interface AttackState {
   def: AttackDef;
+  /** 出招时体力为零：使用力竭版招式（更慢、更轻）。 */
+  exhausted: boolean;
   elapsed: number;
   dirX: number;
   dirZ: number;
@@ -252,7 +264,8 @@ export const ROUND_INTRO_TIME = 1.85;
 export const ROUND_END_TIME = 2.35;
 export const ROUND_TIME = 99;
 export const WINS_NEEDED = 2;
-export const DODGE_COST = 35;
+export const DODGE_COST = TUNING.stamina.dodgeCost;
+export const STAMINA_MAX = TUNING.stamina.max;
 export const DODGE_DURATION = 0.24;
 export const DODGE_IFRAME_START = 0.05;
 export const DODGE_IFRAME_END = 0.2;

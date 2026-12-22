@@ -2128,3 +2128,277 @@ kbd {
     animation: none;
   }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Touch controls (手机 / 平板)                                               */
+/* ------------------------------------------------------------------------- */
+
+.touch-root {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  --t-big: clamp(78px, 24vh, 112px);
+  --t-mid: clamp(58px, 17vh, 82px);
+  --t-pad-r: calc(env(safe-area-inset-right, 0px) + 18px);
+  --t-pad-b: calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+
+.touch-layer {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+
+.touch-layer[hidden],
+.touch-layer [hidden] {
+  display: none !important;
+}
+
+.t-stick-zone {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 46%;
+  height: 72%;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.t-stick-base {
+  position: fixed;
+  width: 112px;
+  height: 112px;
+  margin: -56px 0 0 -56px;
+  border-radius: 50%;
+  border: 2px solid rgba(231, 199, 143, 0.5);
+  background: radial-gradient(circle, rgba(231, 199, 143, 0.1), rgba(6, 11, 16, 0.4));
+  pointer-events: none;
+}
+
+.t-stick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(246, 223, 170, 0.95), rgba(184, 140, 72, 0.9));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%);
+}
+
+.t-btn {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 2px solid rgba(231, 199, 143, 0.62);
+  background: radial-gradient(circle at 35% 28%, rgba(52, 62, 66, 0.82), rgba(8, 13, 17, 0.8));
+  color: #f2e4c4;
+  font-family: var(--font-serif, "Songti SC", "Noto Serif SC", serif);
+  font-weight: 700;
+  padding: 0;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  transition: transform 0.06s, background 0.06s;
+}
+
+.t-btn.down {
+  transform: scale(0.93);
+  background: radial-gradient(circle at 35% 28%, rgba(231, 199, 143, 0.5), rgba(60, 44, 20, 0.85));
+}
+
+.t-btn:disabled {
+  opacity: 0.35;
+}
+
+.t-atk {
+  right: var(--t-pad-r);
+  bottom: var(--t-pad-b);
+  width: var(--t-big);
+  height: var(--t-big);
+  font-size: calc(var(--t-big) * 0.42);
+  border-color: rgba(255, 98, 80, 0.85);
+  color: #ffd9cf;
+}
+
+.t-guard {
+  right: calc(var(--t-pad-r) + var(--t-big) + 12px);
+  bottom: var(--t-pad-b);
+  width: var(--t-mid);
+  height: var(--t-mid);
+  font-size: calc(var(--t-mid) * 0.42);
+  border-color: rgba(127, 176, 184, 0.9);
+  color: #d9f1f4;
+}
+
+.t-dodge {
+  right: calc(var(--t-pad-r) + (var(--t-big) - var(--t-mid)) / 2);
+  bottom: calc(var(--t-pad-b) + var(--t-big) + 10px);
+  width: var(--t-mid);
+  height: var(--t-mid);
+  font-size: calc(var(--t-mid) * 0.42);
+}
+
+.t-mode {
+  right: calc(var(--t-pad-r) + var(--t-big) + 12px);
+  bottom: calc(var(--t-pad-b) + var(--t-mid) + 10px);
+  width: var(--t-mid);
+  height: var(--t-mid);
+  font-size: calc(var(--t-mid) * 0.26);
+  line-height: 1.1;
+  text-align: center;
+}
+
+.t-mode-label {
+  max-width: 90%;
+}
+
+.t-pull,
+.t-pick {
+  width: calc(var(--t-mid) * 0.82);
+  height: calc(var(--t-mid) * 0.82);
+  font-size: calc(var(--t-mid) * 0.34);
+  bottom: calc(var(--t-pad-b) + var(--t-big) + 10px);
+}
+
+.t-pull {
+  right: calc(var(--t-pad-r) + var(--t-big) + 12px);
+  border-color: rgba(255, 98, 80, 0.85);
+}
+
+.t-pick {
+  right: calc(var(--t-pad-r) + var(--t-big) + var(--t-mid) + 28px);
+}
+
+.t-menu {
+  position: absolute;
+  right: calc(var(--t-pad-r) + var(--t-big) + var(--t-mid) + 24px);
+  bottom: calc(var(--t-pad-b) + var(--t-mid) + 10px);
+  display: flex;
+  flex-direction: row-reverse;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.t-chip {
+  min-width: 68px;
+  height: var(--t-mid);
+  padding: 0 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  border: 2px solid rgba(231, 199, 143, 0.5);
+  background: rgba(8, 13, 17, 0.88);
+  color: #f2e4c4;
+  font-size: 15px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+}
+
+.t-chip i {
+  font-style: normal;
+  font-size: 11px;
+  color: #b9a883;
+}
+
+.t-chip.hot {
+  background: rgba(214, 170, 96, 0.92);
+  color: #1a1206;
+  border-color: #fff0c8;
+  transform: translateY(-4px) scale(1.06);
+}
+
+.t-chip.hot i {
+  color: #4a3410;
+}
+
+.t-pause {
+  position: absolute;
+  pointer-events: auto;
+  top: calc(env(safe-area-inset-top, 0px) + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 44px;
+  height: 30px;
+  margin-top: 62px;
+  border-radius: 6px;
+  border: 1px solid rgba(231, 199, 143, 0.4);
+  background: rgba(8, 13, 17, 0.6);
+  color: #e8d7ae;
+  font-size: 14px;
+  padding: 0;
+}
+
+.t-rotate {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 99;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: rgba(4, 8, 11, 0.94);
+  color: #f2e4c4;
+  pointer-events: auto;
+  font-size: 18px;
+  letter-spacing: 0.12em;
+}
+
+.t-rotate-icon {
+  display: block;
+  font-size: 54px;
+  margin-bottom: 8px;
+  animation: t-spin 2.4s ease-in-out infinite;
+}
+
+@keyframes t-spin {
+  0%, 15% { transform: rotate(0); }
+  60%, 100% { transform: rotate(90deg); }
+}
+
+@media (pointer: coarse) and (orientation: portrait) {
+  .t-rotate {
+    display: flex;
+  }
+}
+
+/* 手机横屏：压缩 HUD，把画面还给擂台。 */
+@media (pointer: coarse) and (max-height: 520px) {
+  .hud {
+    padding: 6px 10px;
+  }
+
+  .hud-player {
+    padding: 6px 9px 5px;
+    width: calc(50vw - 64px);
+  }
+
+  .hud-player .status-row,
+  .hud-player .bar.poise,
+  .hud-hint {
+    display: none !important;
+  }
+
+  .hud-name {
+    font-size: 16px;
+  }
+
+  .timer {
+    font-size: 26px;
+  }
+
+  .overlay.menu {
+    padding: 10px 14px 16px;
+  }
+
+  .menu-title {
+    font-size: 44px;
+  }
+}

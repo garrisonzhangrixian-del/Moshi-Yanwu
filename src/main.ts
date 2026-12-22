@@ -14,6 +14,7 @@ import {
 import { GameRenderer } from './render/renderer';
 import { GameUI, type StartConfig } from './ui';
 import { GameAudio } from './audio';
+import { TouchControls } from './touch';
 import { OnlineSession, type OnlineLoadout } from './net/online';
 import { applyNetSnapshot, createNetSnapshot, type NetSnapshot } from './net/snapshot';
 
@@ -38,8 +39,9 @@ function quickHintFor(f: Fighter): string {
   const mode = attackModeDef(def, f.attackModeIndex);
   const switchable = attackModeCount(def) > 1;
   let hint = `左键 ${mode.label}${switchable ? '（F 变招）' : ''}`;
+  hint += ' · Shift 格挡（按住）';
   if (f.weapon === 'shield') {
-    hint += ` · Shift 格挡 · Q ${getShieldModeLabel(f.shieldMode)} · 右键 掷盾`;
+    hint += ` · Q ${getShieldModeLabel(f.shieldMode)} · 右键 掷盾`;
   } else if (f.weapon === 'rope') {
     hint += ' · 右键 单端长甩';
   } else if (def.throwDef && THROW_HINTS[f.weapon]) {
@@ -57,6 +59,11 @@ function main(): void {
   const sim = new Sim();
   const renderer = new GameRenderer(canvas);
   const input = new InputManager(canvas, (clientX, clientY) => renderer.screenToGround(clientX, clientY));
+  const touch = new TouchControls(document.getElementById('app') ?? document.body);
+  input.attachTouch(touch, () => {
+    const opp = sim.fighters[netMode === 'guest' ? 0 : 1];
+    return opp.alive ? { x: opp.x, z: opp.z } : null;
+  });
   const ai = new AIController();
   const audio = new GameAudio();
   let ui: GameUI;
@@ -294,13 +301,15 @@ function main(): void {
   function syncHint(): void {
     const humanIndex: 0 | 1 = netMode === 'guest' ? 1 : 0;
     const p = sim.fighters[humanIndex];
-    let hint = quickHintFor(p);
+    let hint = touch.supported ? '' : quickHintFor(p);
     if (p.attack && p.attack.def.kind === 'lash' && attackPhase(p.attack.def, p.attack.elapsed) === 'recovery') {
       hint += ' · 收绳中';
     }
-    else hint += ' · 空格 闪避';
-    if (p.stuckKnives > 0) hint += ` · R 拔刀（${p.stuckKnives}）`;
-    hint += netMode === 'local' ? '　·　Esc 暂歇' : '　·　Esc 离开';
+    else if (!touch.supported) hint += ' · 空格 闪避';
+    if (!touch.supported) {
+      if (p.stuckKnives > 0) hint += ` · R 拔刀（${p.stuckKnives}）`;
+      hint += netMode === 'local' ? '　·　Esc 暂歇' : '　·　Esc 离开';
+    }
     if (hint !== lastHint) {
       lastHint = hint;
       ui.setHint(hint);
@@ -448,6 +457,13 @@ function main(): void {
     };
   }
 
+  window.addEventListener('moshi-touch-pause', () => {
+    if (appMode !== 'playing') return;
+    if (netMode !== 'local') ui.toggleOnlineQuit();
+    else if (paused) resumeGame();
+    else if (sim.state.phase !== 'matchEnd') pauseGame();
+  });
+
   window.addEventListener('keydown', (e) => {
     if (e.repeat) return;
     const target = e.target as HTMLElement | null;
@@ -574,6 +590,19 @@ function main(): void {
       local.aimZ = lastGuestControl.aimZ;
       local.throwHeld = lastGuestControl.throwHeld;
       local.aimHeld = lastGuestControl.throwHeld;
+    }
+    {
+      const humanIdx = netMode === 'guest' ? 1 : 0;
+      const hf = sim.fighters[humanIdx];
+      touch.setVisible(appMode === 'playing' && !paused && !ui.isOnlineQuitOpen() && sim.state.phase !== 'matchEnd');
+      touch.setContext({
+        weapon: hf.weapon,
+        ammo: hf.ammo,
+        attackModeIndex: hf.attackModeIndex,
+        stuckKnives: hf.stuckKnives,
+        canPickup: sim.pickups.some((pk) => Math.hypot(pk.x - hf.x, pk.z - hf.z) < 1.45),
+        shieldModeLabel: getShieldModeLabel(hf.shieldMode),
+      });
     }
     renderer.aimPreviewEnabled = appMode === 'playing' && !paused && sim.state.phase === 'active';
     renderer.update(sim, paused ? 0 : dt);

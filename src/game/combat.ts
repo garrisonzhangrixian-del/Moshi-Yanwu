@@ -1,5 +1,6 @@
 import { clamp, smoothstep } from './math';
 import { attackPhase, attackPhaseProgress, type AttackDef } from './weapons';
+import { TUNING } from './tuning';
 
 export type MeleePosePhase = 'windup' | 'active' | 'recovery' | 'done';
 
@@ -50,6 +51,38 @@ function restExtension(def: AttackDef): number {
 function extensionAtActive(def: AttackDef, activeProgress: number): number {
   const start = def.bladeStart * 0.75;
   return start + (def.reach - start) * smoothstep(clamp(activeProgress, 0, 1));
+}
+
+/** 武器末端相对身体中心的位置（活跃段内，progress 0..1）。 */
+export function weaponTipOffset(def: AttackDef, activeProgress: number, aimAngle: number): [number, number] {
+  if (attackIsSwept(def)) {
+    const a = swingAngleAtActive(def, activeProgress, aimAngle);
+    return [Math.cos(a) * def.reach, Math.sin(a) * def.reach];
+  }
+  const e = Math.max(def.bladeStart, extensionAtActive(def, activeProgress));
+  return [Math.cos(aimAngle) * e, Math.sin(aimAngle) * e];
+}
+
+const exhaustedCache = new Map<AttackDef, AttackDef>();
+
+/**
+ * 体力为零时的招式变体：启动 0.3s、判定与收招拖长、伤害与击退降低。
+ * id 不变；是否为力竭版由 AttackState.exhausted 标记。
+ */
+export function exhaustedAttackDef(def: AttackDef): AttackDef {
+  let out = exhaustedCache.get(def);
+  if (out) return out;
+  const ex = TUNING.exhausted;
+  out = {
+    ...def,
+    windup: ex.attackWindup,
+    active: def.active * ex.attackDurationMul,
+    recovery: def.recovery * ex.attackDurationMul,
+    damage: def.damage * ex.damageMul,
+    knockbackSpeed: def.knockbackSpeed * ex.knockbackMul,
+  };
+  exhaustedCache.set(def, out);
+  return out;
 }
 
 /** Shared visual + collision pose. Time is measured from the start of the attack. */
@@ -120,6 +153,14 @@ export function attackHitSegments(
   const to = clamp(elapsed, activeStart, activeEnd);
   const fromProgress = (from - activeStart) / def.active;
   const toProgress = (to - activeStart) / def.active;
+
+  // 只有「正在运动」的武器才有伤害：武器末端在这一小段时间内的位移速度必须达到阈值。
+  if (to - from > 1e-6) {
+    const a = weaponTipOffset(def, fromProgress, aimAngle);
+    const b = weaponTipOffset(def, toProgress, aimAngle);
+    const speed = Math.hypot(b[0] - a[0], b[1] - a[1]) / (to - from);
+    if (speed < TUNING.melee.minWeaponSpeed) return [];
+  }
 
   if (attackIsSwept(def)) {
     const angleFrom = swingAngleAtActive(def, fromProgress, aimAngle);

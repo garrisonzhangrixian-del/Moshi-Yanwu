@@ -14,7 +14,8 @@ import {
   segmentCircleHit,
   TAU,
 } from './math';
-import { attackHitSegments } from './combat';
+import { attackHitSegments, exhaustedAttackDef } from './combat';
+import { TUNING, guardTuning, isExhausted } from './tuning';
 import {
   BASE_MOVE_SPEED,
   DAMAGE_FLOOR,
@@ -67,10 +68,6 @@ const ACCENTS = ['#32d6c8', '#ff5a4b'];
 const DODGE_DISTANCE = 3.15;
 const THROW_ORIGIN_OFFSET = 0.38;
 const THROW_ORIGIN_Y = 1.08;
-const STAMINA_REGEN = 28;
-const GUARD_REGEN = 16;
-const GUARD_FACING_DOT = 0.5;
-const GUARD_BREAK_STUN = 0.95;
 const KNIFE_REGEN_FLOOR = 0.45;
 const AUTO_PICKUP_RADIUS = 0.72;
 const MANUAL_PICKUP_RADIUS = 1.45;
@@ -91,7 +88,8 @@ interface HitOptions {
   weapon: WeaponId;
   kind: string;
   interrupt?: boolean;
-  poiseDamage?: number;
+  /** 近战命中：被格挡时攻击者会被击退并损失体力。 */
+  melee?: boolean;
 }
 
 type ProjectilePhase = 'outbound' | 'bounce' | 'returning';
@@ -153,7 +151,7 @@ export class Sim {
       aimZ: 0,
       hp: 100,
       maxHp: 100,
-      stamina: 100,
+      stamina: TUNING.stamina.max,
       staminaDelay: 0,
       alive: true,
       weapon: 'none',
@@ -174,8 +172,9 @@ export class Sim {
       aimHeld: false,
       guardHeld: false,
       guarding: false,
-      guardPoise: 100,
-      guardRegenDelay: 0,
+      guardPhase: 'idle',
+      guardTimer: 0,
+      guardStartDur: 0,
       blockFlash: 0,
       ropeZone: null,
       ropeRetract: 0,
@@ -287,7 +286,7 @@ export class Sim {
       f.aimX = f.index === 0 ? -2 : 2;
       f.aimZ = 0;
       f.hp = f.maxHp;
-      f.stamina = 100;
+      f.stamina = TUNING.stamina.max;
       f.staminaDelay = 0;
       f.alive = true;
       f.weapon = f.startWeapon;
@@ -305,8 +304,9 @@ export class Sim {
       f.aimHeld = false;
       f.guardHeld = false;
       f.guarding = false;
-      f.guardPoise = 100;
-      f.guardRegenDelay = 0;
+      f.guardPhase = 'idle';
+      f.guardTimer = 0;
+      f.guardStartDur = 0;
       f.blockFlash = 0;
       f.ropeZone = null;
       f.ropeRetract = 0;
@@ -435,7 +435,7 @@ export class Sim {
       f.dodge === null &&
       f.pullElapsed === null &&
       f.throwRecover <= 0 &&
-      !f.guarding
+      f.guardPhase === 'idle'
     );
   }
 
@@ -487,16 +487,12 @@ export class Sim {
     f.aimHeld = ctrl.throwHeld;
     if (ctrl.modePressed) this.cycleAttackMode(f);
 
+    if (ctrl.selectAttackMode >= 0) this.selectAttackMode(f, ctrl.selectAttackMode);
+
     if (f.staminaDelay > 0) {
       f.staminaDelay -= dt;
     } else {
-      f.stamina = Math.min(100, f.stamina + STAMINA_REGEN * dt);
-    }
-
-    if (f.guardRegenDelay > 0) {
-      f.guardRegenDelay -= dt;
-    } else if (!f.guarding) {
-      f.guardPoise = Math.min(100, f.guardPoise + GUARD_REGEN * dt);
+      f.stamina = Math.min(TUNING.stamina.max, f.stamina + TUNING.stamina.regenPerSec * dt);
     }
 
     // Bleeding damage.
@@ -577,10 +573,8 @@ export class Sim {
       this.faceAim(f);
     }
 
-    f.guardHeld = ctrl.guardHeld && f.weapon === 'shield';
-    let guarding =
-      f.guardHeld &&
-      f.weapon === 'shield' &&
+    f.guardHeld = ctrl.guardHeld;
+    const canGuard =
       !wasStunned &&
       f.stunTimer <= 0 &&
       !f.attack &&
@@ -589,10 +583,9 @@ export class Sim {
       f.throwRecover <= 0;
 
     if (!wasStunned && ctrl.dodgePressed && !f.dodge) {
-      if (this.tryDodge(f, ctrl)) guarding = false;
+      this.tryDodge(f, ctrl);
     }
-
-    f.guarding = guarding && !f.dodge;
+    this.updateGuard(f, canGuard && !f.dodge, dt);
 
     const usable =
       !wasStunned &&
@@ -602,7 +595,7 @@ export class Sim {
       !f.dodge &&
       f.pullElapsed === null;
 
-    if (usable && !f.guarding) {
+    if (usable && f.guardPhase === 'idle') {
       if (f.throwRecover <= 0) {
         if (ctrl.interactPressed) this.tryPickup(f, MANUAL_PICKUP_RADIUS);
         if (ctrl.pullPressed) this.tryStartPull(f);
@@ -618,7 +611,7 @@ export class Sim {
       }
     }
 
-    if (f.attack || f.pullElapsed !== null || f.dodge) f.guarding = false;
+    if (f.attack || f.pullElapsed !== null || f.dodge) this.cancelGuard(f);
 
     // Movement.
     if (!wasStunned && f.stunTimer <= 0 && f.knockTime <= 0 && !f.dodge && f.pullElapsed === null) {
@@ -633,7 +626,7 @@ export class Sim {
         let speed = BASE_MOVE_SPEED * this.getCarrySpeed(f);
         speed *= 1 - Math.min(MAX_STUCK_KNIVES, f.stuckKnives) * KNIFE_SLOW_PER_KNIFE;
         speed *= this.phaseMoveFactor(f);
-        if (f.guarding) speed *= 0.32;
+        speed *= this.guardMoveFactor(f);
         f.x += mx * speed * dt;
         f.z += mz * speed * dt;
       }
@@ -650,6 +643,101 @@ export class Sim {
       f.velocityX = (f.x - prevX) / dt;
       f.velocityZ = (f.z - prevZ) / dt;
     }
+  }
+
+  /** 消耗体力并重置恢复计时（最后一次消耗后 regenDelay 秒才开始恢复）。 */
+  private spendStamina(f: Fighter, amount: number): void {
+    if (amount <= 0) return;
+    f.stamina = Math.max(0, f.stamina - amount);
+    f.staminaDelay = TUNING.stamina.regenDelay;
+  }
+
+  private cancelGuard(f: Fighter): void {
+    f.guarding = false;
+    f.guardHeld = false;
+    f.guardPhase = 'idle';
+    f.guardTimer = 0;
+  }
+
+  private guardMoveFactor(f: Fighter): number {
+    const G = TUNING.guard;
+    if (f.guardPhase === 'startup') return G.moveStartup;
+    if (f.guardPhase === 'active') return G.moveActive;
+    if (f.guardPhase === 'release') return G.moveRelease;
+    return 1;
+  }
+
+  /** 格挡流程：启动 → 生效（长按保持，持续耗体力）→ 停止。 */
+  private updateGuard(f: Fighter, allowed: boolean, dt: number): void {
+    const G = TUNING.guard;
+    if (!allowed) {
+      if (f.guardPhase !== 'idle') this.cancelGuard(f);
+      return;
+    }
+    switch (f.guardPhase) {
+      case 'idle':
+        if (f.guardHeld) {
+          f.guardPhase = 'startup';
+          f.guardTimer = 0;
+          f.guardStartDur = isExhausted(f.stamina) ? TUNING.exhausted.guardStartup : G.startup;
+          this.events.push({ type: 'guardStart', x: f.x, z: f.z, sourceId: f.id, color: f.accent, exhausted: f.guardStartDur > G.startup });
+        }
+        break;
+      case 'startup':
+        f.guardTimer += dt;
+        if (f.guardTimer >= f.guardStartDur) {
+          f.guardTimer = 0;
+          f.guardPhase = f.guardHeld ? 'active' : 'release';
+          if (f.guardHeld) this.events.push({ type: 'guardUp', x: f.x, z: f.z, sourceId: f.id, color: f.accent });
+        }
+        break;
+      case 'active':
+        f.guardTimer += dt;
+        this.spendStamina(f, G.drainPerSec * guardTuning(f.weapon).drainMul * dt);
+        if (!f.guardHeld) {
+          f.guardPhase = 'release';
+          f.guardTimer = 0;
+        }
+        break;
+      case 'release':
+        f.guardTimer += dt;
+        if (f.guardTimer >= G.release) {
+          f.guardPhase = 'idle';
+          f.guardTimer = 0;
+        }
+        break;
+    }
+    f.guarding = f.guardPhase === 'active';
+  }
+
+  /** 近战攻击被格挡：攻击者被击退、被打断并损失大量体力。 */
+  private punishBlockedAttacker(opts: HitOptions, defender: Fighter, penaltyMul: number): void {
+    const attacker = this.fighters.find((x) => x.id === opts.sourceId);
+    if (!attacker || !attacker.alive || attacker === defender) return;
+    const G = TUNING.guard;
+    attacker.attack = null;
+    this.spendStamina(attacker, G.attackerStaminaPenalty * penaltyMul);
+    this.applyKnockback(attacker, -opts.incomingX, -opts.incomingZ, G.attackerKnockSpeed, G.attackerKnockTime, defender.id);
+    attacker.stunTimer = Math.max(attacker.stunTimer, G.attackerStun);
+    this.events.push({
+      type: 'blockRecoil',
+      x: attacker.x,
+      z: attacker.z,
+      y: 1.3,
+      color: attacker.accent,
+      sourceId: defender.id,
+      targetId: attacker.id,
+    });
+  }
+
+  private selectAttackMode(f: Fighter, index: number): void {
+    const def = WEAPON_DEFS[f.weapon];
+    const count = attackModeCount(def);
+    const next = clamp(Math.round(index), 0, count - 1);
+    if (next === f.attackModeIndex) return;
+    f.attackModeIndex = next;
+    const attack = attackModeDef(def, next);
+    this.events.push({ type: 'attackMode', x: f.x, z: f.z, y: 1.7, color: f.accent, sourceId: f.id, label: attack.label, index: next, text: attack.label });
   }
 
   private updateAttack(f: Fighter, opp: Fighter, dt: number): void {
@@ -710,6 +798,7 @@ export class Sim {
           weapon: this.isUnarmed(f) ? 'none' : f.weapon,
           kind: def.id,
           interrupt: true,
+          melee: true,
         });
         break;
       }
@@ -745,12 +834,25 @@ export class Sim {
     if (this.isInvulnerable(target)) return 'ignored';
 
     if (target.guarding) {
+      const gt = guardTuning(target.weapon);
       const facingDot =
         target.facingX * -opts.incomingX + target.facingZ * -opts.incomingZ;
-      if (facingDot >= GUARD_FACING_DOT) {
+      if (facingDot >= gt.arcDot) {
+        const G = TUNING.guard;
+        const exhaustedTarget = isExhausted(target.stamina);
+        let chip = 0;
+        if (exhaustedTarget) {
+          // 体力为零：格挡仍然生效，但依旧会受到「来袭伤害 × 20%」。
+          chip = amount * TUNING.exhausted.guardChipDamage;
+          if (chip > 0) {
+            target.hp = Math.max(0, target.hp - chip);
+            target.hitFlash = Math.max(target.hitFlash, 0.1);
+          }
+        } else {
+          // 成功格挡：消耗少量体力。
+          this.spendStamina(target, (G.blockCostBase + G.blockCostPerDamage * amount) * gt.costMul);
+        }
         target.blockFlash = 0.22;
-        target.guardRegenDelay = 0.9;
-        target.guardPoise -= opts.poiseDamage ?? amount * 1.8 + 10;
         this.events.push({
           type: 'block',
           x: target.x + opts.incomingX * 0.5,
@@ -760,28 +862,12 @@ export class Sim {
           sourceId: opts.sourceId,
           targetId: target.id,
           amount,
+          chip,
+          exhausted: exhaustedTarget,
           kind: opts.kind,
         });
-        if (target.guardPoise <= 0) {
-          target.guardPoise = 0;
-          target.guarding = false;
-          target.guardHeld = false;
-          target.guardRegenDelay = 1.3;
-          target.blockFlash = 0.4;
-          target.stunTimer = Math.max(target.stunTimer, GUARD_BREAK_STUN);
-          target.attack = null;
-          target.pullElapsed = null;
-          target.dodge = null;
-          this.events.push({
-            type: 'guardBreak',
-            x: target.x,
-            z: target.z,
-            y: 1.5,
-            color: '#ffd58a',
-            targetId: target.id,
-            sourceId: opts.sourceId,
-          });
-        }
+        if (opts.melee) this.punishBlockedAttacker(opts, target, gt.penaltyMul);
+        if (target.hp <= 0) this.killFighter(target, opts.sourceId);
         return 'blocked';
       }
     }
@@ -790,7 +876,7 @@ export class Sim {
       target.attack = null;
       target.dodge = null;
       target.pullElapsed = null;
-      target.guarding = false;
+      this.cancelGuard(target);
     }
 
     if (amount > 0) {
@@ -853,8 +939,7 @@ export class Sim {
     target.attack = null;
     target.dodge = null;
     target.pullElapsed = null;
-    target.guarding = false;
-    target.guardHeld = false;
+    this.cancelGuard(target);
     target.knockVX = dirX * speed;
     target.knockVZ = dirZ * speed;
     target.knockTime = time;
@@ -904,8 +989,7 @@ export class Sim {
     f.attack = null;
     f.dodge = null;
     f.pullElapsed = null;
-    f.guarding = false;
-    f.guardHeld = false;
+    this.cancelGuard(f);
     f.knockTime = 0;
     f.knockVX = 0;
     f.knockVZ = 0;
@@ -962,10 +1046,8 @@ export class Sim {
       dirZ = -f.facingZ;
     }
 
-    f.stamina = Math.max(0, f.stamina - DODGE_COST);
-    f.staminaDelay = 0.6;
-    f.guarding = false;
-    f.guardHeld = false;
+    this.spendStamina(f, DODGE_COST);
+    this.cancelGuard(f);
 
     const knives = Math.min(MAX_STUCK_KNIVES, f.stuckKnives);
     let hpCost = 0;
@@ -1000,16 +1082,19 @@ export class Sim {
 
   private tryStartAttack(f: Fighter): boolean {
     if (!this.canStartAction(f)) return false;
-    if (f.guardHeld) return false;
     const wdef = WEAPON_DEFS[f.weapon];
     const unarmed = this.isUnarmed(f);
     const count = unarmed ? 1 : attackModeCount(wdef);
     const modeIndex = unarmed ? 0 : clamp(Math.round(f.attackModeIndex), 0, count - 1);
-    const def = unarmed ? WEAPON_DEFS.none.melee : attackModeDef(wdef, modeIndex);
+    const baseDef = unarmed ? WEAPON_DEFS.none.melee : attackModeDef(wdef, modeIndex);
+    const exhausted = isExhausted(f.stamina);
+    const def = exhausted ? exhaustedAttackDef(baseDef) : baseDef;
+    if (TUNING.stamina.meleeCost > 0) this.spendStamina(f, TUNING.stamina.meleeCost);
     f.attackModeIndex = modeIndex;
     const [dirX, dirZ] = this.aimDir(f);
     const state: AttackState = {
       def,
+      exhausted,
       elapsed: 0,
       dirX,
       dirZ,
@@ -1018,7 +1103,6 @@ export class Sim {
       isSpecial: modeIndex === 1,
     };
     f.attack = state;
-    f.guarding = false;
     f.facingX = dirX;
     f.facingZ = dirZ;
     this.events.push({
@@ -1030,6 +1114,7 @@ export class Sim {
       weapon: unarmed ? 'none' : f.weapon,
       label: def.label,
       special: state.isSpecial,
+      exhausted,
     });
     return true;
   }
@@ -1055,8 +1140,7 @@ export class Sim {
     if (f.stunTimer > 0 || f.attack || f.dodge) return;
     if (f.pullElapsed !== null) return;
     f.pullElapsed = 0;
-    f.guarding = false;
-    f.guardHeld = false;
+    this.cancelGuard(f);
     this.events.push({
       type: 'pullStart',
       x: f.x,
@@ -1081,6 +1165,11 @@ export class Sim {
     const td = def.throwDef;
     if (!td) return false;
     if (f.weapon === 'knives' && f.ammo <= 0) return false;
+    if (TUNING.exhausted.blockThrow && isExhausted(f.stamina)) {
+      this.events.push({ type: 'noStamina', x: f.x, z: f.z, color: '#ffd58a', sourceId: f.id, targetId: f.id, reason: 'throw' });
+      return false;
+    }
+    if (TUNING.stamina.throwCost > 0) this.spendStamina(f, TUNING.stamina.throwCost);
     this.spawnThrow(f, td);
     return true;
   }
@@ -1165,8 +1254,7 @@ export class Sim {
       f.weapon = 'none';
       f.ammo = 0;
       f.attackModeIndex = 0;
-      f.guarding = false;
-      f.guardHeld = false;
+      this.cancelGuard(f);
     }
     f.throwRecover = td.throwRecover;
     f.throwHeld = false;
@@ -1224,8 +1312,7 @@ export class Sim {
     f.weapon = best.weapon;
     f.ammo = best.ammo;
     f.attackModeIndex = 0;
-    f.guardHeld = false;
-    f.guarding = false;
+    this.cancelGuard(f);
     this.pickups.splice(this.pickups.indexOf(best), 1);
     this.events.push({
       type: 'pickup',
@@ -1458,7 +1545,8 @@ export class Sim {
   }
 
   private isGuardFacing(target: Fighter, incomingX: number, incomingZ: number): boolean {
-    return target.facingX * -incomingX + target.facingZ * -incomingZ >= GUARD_FACING_DOT;
+    const dot = target.facingX * -incomingX + target.facingZ * -incomingZ;
+    return dot >= guardTuning(target.weapon).arcDot;
   }
 
   private dropProjectile(p: Projectile, x: number, z: number, reason: string): void {
@@ -1650,8 +1738,7 @@ export class Sim {
         owner.weapon = 'shield';
         owner.ammo = 0;
         owner.attackModeIndex = 0;
-        owner.guarding = false;
-        owner.guardHeld = false;
+        this.cancelGuard(owner);
         p.alive = false;
         this.events.push({
           type: 'shieldCatch',

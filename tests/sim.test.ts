@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Sim } from '../src/game/sim';
+import { TUNING } from '../src/game/tuning';
 import {
   DAMAGE_FLOOR,
   MAX_KNIVES,
@@ -289,13 +290,14 @@ describe('shield modes', () => {
     const sim = makeActive('shield', 'dagger');
     place(sim, -2, 0, -0.8, 0);
     const p2 = sim.fighters[1];
-    stepSim(sim, { guardHeld: true });
+    for (let i = 0; i < 24; i++) stepSim(sim, { guardHeld: true });
+    expect(sim.fighters[0].guarding).toBe(true);
     for (let i = 0; i < 45; i++) {
       stepSim(sim, { guardHeld: true }, { attackHeld: true });
     }
     const p1 = sim.fighters[0];
     expect(p2.hp).toBe(100);
-    expect(p1.guardPoise).toBeLessThan(100);
+    expect(p1.stamina).toBeLessThan(TUNING.stamina.max);
   });
 
   it('does not block a strike from outside the narrow guard cone', () => {
@@ -304,6 +306,7 @@ describe('shield modes', () => {
     const p1 = sim.fighters[0];
     const p2 = sim.fighters[1];
     // Keep the shield facing +X while the dagger attacks from -Z.
+    for (let i = 0; i < 24; i++) stepSim(sim, { guardHeld: true, aimX: 5, aimZ: 0 });
     for (let i = 0; i < 50; i++) {
       stepSim(sim, { guardHeld: true, aimX: 5, aimZ: 0 }, { attackHeld: true });
     }
@@ -318,10 +321,11 @@ describe('dodge, stamina and flying knives', () => {
     const p = sim.fighters[0];
     p.stuckKnives = 2;
     p.hp = 100;
-    p.stamina = 100;
+    p.stamina = TUNING.stamina.max;
+    p.staminaDelay = 0;
     const events = stepSim(sim, { dodgePressed: true, moveX: 1, moveZ: 0 });
     expect(hasType(events, 'dodge')).toBe(true);
-    expect(p.stamina).toBeCloseTo(100 - DODGE_COST, 4);
+    expect(p.stamina).toBeCloseTo(TUNING.stamina.max - DODGE_COST, 4);
     expect(p.hp).toBeCloseTo(96, 4);
     expect(p.dodge).not.toBeNull();
   });
@@ -649,5 +653,164 @@ describe('melee windows and weapon specials', () => {
     expect(sim.state.roundWinner).toBe(0);
     expect(sim.state.roundReason).toBe('time');
     expect(hasType(events, 'roundEnd')).toBe(true);
+  });
+});
+
+
+describe('stamina, guard and exhaustion rules', () => {
+  const frames = (seconds: number) => Math.round(seconds / DT);
+
+  it('gives every melee attack the same 0.1s startup', () => {
+    for (const id of WEAPON_ORDER) {
+      const d = WEAPON_DEFS[id];
+      expect(d.melee.windup).toBe(TUNING.melee.windup);
+      if (d.special) expect(d.special.windup).toBe(TUNING.melee.windup);
+    }
+    expect(TUNING.melee.windup).toBe(0.1);
+  });
+
+  it('only damages once the weapon is moving: nothing lands during the 0.1s startup', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -1, 0, 1, 0);
+    const p2 = sim.fighters[1];
+    for (let i = 0; i < 5; i++) stepSim(sim, { attackHeld: true });
+    expect(p2.hp).toBe(100);
+    for (let i = 0; i < 30; i++) stepSim(sim, {});
+    expect(p2.hp).toBeLessThan(100);
+  });
+
+  it('waits 0.8s after spending stamina, then regenerates slowly', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -4, 0, -6, 4);
+    const p = sim.fighters[0];
+    p.stamina = TUNING.stamina.max;
+    p.staminaDelay = 0;
+    stepSim(sim, { dodgePressed: true, moveX: 1, moveZ: 0 });
+    const after = p.stamina;
+    expect(after).toBeCloseTo(TUNING.stamina.max - DODGE_COST, 3);
+    for (let i = 0; i < frames(0.7); i++) stepSim(sim);
+    expect(p.stamina).toBeCloseTo(after, 3);
+    for (let i = 0; i < frames(0.1 + 1); i++) stepSim(sim);
+    const gained = p.stamina - after;
+    expect(gained).toBeGreaterThan(TUNING.stamina.regenPerSec * 0.8);
+    expect(gained).toBeLessThan(TUNING.stamina.regenPerSec * 1.3);
+  });
+
+  it('runs the guard as startup 0.3s, active while held, release 0.2s', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -4, 0, 6, 4);
+    const p = sim.fighters[0];
+    stepSim(sim, { guardHeld: true });
+    expect(p.guardPhase).toBe('startup');
+    expect(p.guarding).toBe(false);
+    let n = 1;
+    while (p.guardPhase === 'startup' && n < 60) {
+      stepSim(sim, { guardHeld: true });
+      n += 1;
+    }
+    expect(n).toBeGreaterThanOrEqual(frames(TUNING.guard.startup) - 1);
+    expect(n).toBeLessThanOrEqual(frames(TUNING.guard.startup) + 2);
+    expect(p.guardPhase).toBe('active');
+    expect(p.guarding).toBe(true);
+    const before = p.stamina;
+    for (let i = 0; i < 30; i++) stepSim(sim, { guardHeld: true });
+    expect(p.guardPhase).toBe('active');
+    expect(p.stamina).toBeLessThan(before);
+    stepSim(sim, { guardHeld: false });
+    expect(p.guardPhase).toBe('release');
+    expect(p.guarding).toBe(false);
+    let r = 1;
+    while (p.guardPhase === 'release' && r < 60) {
+      stepSim(sim, { guardHeld: false });
+      r += 1;
+    }
+    expect(r).toBeGreaterThanOrEqual(frames(TUNING.guard.release) - 1);
+    expect(r).toBeLessThanOrEqual(frames(TUNING.guard.release) + 2);
+    expect(p.guardPhase).toBe('idle');
+  });
+
+  it('works with any weapon: a successful block costs little, and the attacker is knocked back and drained', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -0.8, 0, 0.6, 0);
+    const p1 = sim.fighters[0];
+    const p2 = sim.fighters[1];
+    for (let i = 0; i < 24; i++) stepSim(sim, { guardHeld: true });
+    expect(p1.guarding).toBe(true);
+    const defenderBefore = p1.stamina;
+    const attackerBefore = p2.stamina;
+    const events: SimEvent[] = [];
+    for (let i = 0; i < 30 && !hasType(events, 'block'); i++) {
+      events.push(...stepSim(sim, { guardHeld: true }, { attackHeld: true }));
+    }
+    expect(hasType(events, 'block')).toBe(true);
+    expect(p1.hp).toBe(100);
+    const defenderLoss = defenderBefore - p1.stamina;
+    const attackerLoss = attackerBefore - p2.stamina;
+    expect(defenderLoss).toBeGreaterThan(0);
+    expect(defenderLoss).toBeLessThan(20);
+    expect(attackerLoss).toBeGreaterThanOrEqual(TUNING.guard.attackerStaminaPenalty - 1);
+    expect(attackerLoss).toBeGreaterThan(defenderLoss);
+    expect(p2.attack).toBeNull();
+    expect(p2.stunTimer).toBeGreaterThan(0);
+  });
+
+  it('at zero stamina: no throwing', () => {
+    const sim = makeActive('spear', 'dagger');
+    place(sim, -4, 0, 4, 0);
+    const p = sim.fighters[0];
+    p.stamina = 0;
+    p.staminaDelay = 5;
+    stepSim(sim, { throwHeld: true });
+    const events = stepSim(sim, { throwReleased: true });
+    expect(sim.projectiles.length).toBe(0);
+    expect(hasType(events, 'noStamina')).toBe(true);
+  });
+
+  it('at zero stamina: 0.3s startup, longer swing, less damage', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -1, 0, 1, 0);
+    const p1 = sim.fighters[0];
+    const p2 = sim.fighters[1];
+    p1.stamina = 0;
+    p1.staminaDelay = 5;
+    stepSim(sim, { attackHeld: true });
+    const base = WEAPON_DEFS.katana.melee;
+    expect(p1.attack?.exhausted).toBe(true);
+    expect(p1.attack?.def.windup).toBe(TUNING.exhausted.attackWindup);
+    const total = p1.attack!.def.windup + p1.attack!.def.active + p1.attack!.def.recovery;
+    expect(total).toBeGreaterThan(base.windup + base.active + base.recovery);
+    for (let i = 0; i < 80; i++) stepSim(sim);
+    expect(p2.hp).toBeCloseTo(100 - base.damage * TUNING.exhausted.damageMul, 1);
+  });
+
+  it('at zero stamina: guard starts in 0.5s and still takes 20% of the weapon damage', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -0.8, 0, 0.6, 0);
+    const p1 = sim.fighters[0];
+    p1.stamina = 0;
+    p1.staminaDelay = 99;
+    let n = 0;
+    while (!p1.guarding && n < 80) {
+      stepSim(sim, { guardHeld: true });
+      n += 1;
+    }
+    expect(n).toBeGreaterThanOrEqual(frames(TUNING.exhausted.guardStartup) - 1);
+    expect(n).toBeLessThanOrEqual(frames(TUNING.exhausted.guardStartup) + 2);
+    const events: SimEvent[] = [];
+    for (let i = 0; i < 30 && !hasType(events, 'block'); i++) {
+      p1.staminaDelay = 99;
+      events.push(...stepSim(sim, { guardHeld: true }, { attackHeld: true }));
+    }
+    expect(hasType(events, 'block')).toBe(true);
+    expect(p1.hp).toBeCloseTo(100 - WEAPON_DEFS.dagger.melee.damage * TUNING.exhausted.guardChipDamage, 1);
+  });
+
+  it('lets the touch UI pick an attack mode directly', () => {
+    const sim = makeActive('spear', 'dagger');
+    place(sim, -4, 0, 6, 4);
+    stepSim(sim, { selectAttackMode: 1 });
+    expect(sim.fighters[0].attackModeIndex).toBe(1);
+    stepSim(sim, { selectAttackMode: 0 });
+    expect(sim.fighters[0].attackModeIndex).toBe(0);
   });
 });

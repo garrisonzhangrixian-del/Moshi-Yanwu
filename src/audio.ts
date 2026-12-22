@@ -54,6 +54,7 @@ export function requestForSimEvent(e: SimEvent): SfxRequest | null {
     case 'block':
       return { name: 'block' };
     case 'guardBreak':
+    case 'blockRecoil':
       return { name: 'guardBreak' };
     case 'dodge':
       return { name: 'dodge' };

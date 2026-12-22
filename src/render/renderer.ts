@@ -19,6 +19,7 @@ import {
   type WeaponId,
 } from '../game/weapons';
 import { attackPose } from '../game/combat';
+import { TUNING, guardTuning, isExhausted } from '../game/tuning';
 import type { Fighter, Pickup, Projectile, SimEvent } from '../game/types';
 import type { Sim } from '../game/sim';
 import {
@@ -1383,6 +1384,21 @@ export class GameRenderer {
     sealMat.opacity = 0.2 + Math.sin(this.time * 0.8) * 0.03;
   }
 
+  private tipTrail: [number, number] = [0, 0];
+
+  /** 举架程度 0..1：启动期上升，生效期为 1，放下期下降。 */
+  private guardRaise(f: Fighter): number {
+    if (f.guardPhase === 'startup') {
+      const p = clamp(f.guardTimer / Math.max(0.01, f.guardStartDur), 0, 1);
+      return easeOutCubic(p);
+    }
+    if (f.guardPhase === 'active') return 1;
+    if (f.guardPhase === 'release') {
+      return 1 - smoothstep(clamp(f.guardTimer / TUNING.guard.release, 0, 1));
+    }
+    return 0;
+  }
+
   private updateActor(actor: ActorVisual, f: Fighter, dt: number): void {
     const root = actor.root;
     root.position.set(f.x, 0, f.z);
@@ -1436,9 +1452,10 @@ export class GameRenderer {
         bodyX = 0.3;
         bodyY -= 0.04;
       }
-      if (f.guarding) {
-        bodyX = 0.07;
-        bodyY -= 0.055;
+      const guardRaise = this.guardRaise(f);
+      if (guardRaise > 0) {
+        bodyX = 0.07 * guardRaise;
+        bodyY -= 0.055 * guardRaise;
       }
 
       if (f.attack) {
@@ -1490,10 +1507,12 @@ export class GameRenderer {
           mz += zOffset;
           lunge += 0;
         }
-      } else if (f.guarding) {
-        mz += 0.2;
-        my += 0.045;
-        mrx = -0.16;
+      } else if (guardRaise > 0) {
+        // 举架：武器横在身前；启动期逐渐抬起，放下期逐渐收回。
+        mz += 0.2 * guardRaise;
+        my += 0.045 * guardRaise;
+        mrx = lerp(-0.08, -0.16, guardRaise);
+        mry = 0.85 * guardRaise;
       } else if (f.throwHeld) {
         mz -= 0.08;
         mrx = -0.14;
@@ -1546,15 +1565,39 @@ export class GameRenderer {
     // No cone telegraph: damage is resolved by the moving weapon capsule itself.
     actor.telegraph.visible = false;
 
-    // Guard arc in front of a guarding shield (matches the narrow guard cone).
-    if (alive && f.guarding && f.weapon === 'shield') {
+    // 格挡扇区：任意武器举架时显示（启动渐显、生效常亮、放下渐隐），力竭时变琥珀色。
+    const raiseForArc = this.guardRaise(f);
+    if (alive && f.guardPhase !== 'idle' && raiseForArc > 0) {
+      const deg = Math.round(((2 * Math.acos(guardTuning(f.weapon).arcDot)) * 180) / Math.PI);
+      actor.guardArc.geometry = this.getSectorGeometry(deg);
       actor.guardArc.visible = true;
       actor.guardArc.position.set(f.x, 0.041, f.z);
       actor.guardArc.rotation.y = yaw;
       actor.guardArc.scale.set(1.12, 1, 1.0);
-      actor.guardMat.opacity = 0.12 + 0.04 * Math.sin(t * 4.5);
+      const live = f.guardPhase === 'active' ? 0.14 + 0.04 * Math.sin(t * 4.5) : 0.07 * raiseForArc;
+      actor.guardMat.opacity = live;
+      actor.guardMat.color.set(isExhausted(f.stamina) ? 0xd99a55 : 0x7fb0b8);
     } else {
       actor.guardArc.visible = false;
+    }
+
+    // 近战：墨痕只跟随「正在运动的武器末端」，不再显示整段攻击范围。
+    if (alive && f.attack && attackPhase(f.attack.def, f.attack.elapsed) === 'active') {
+      this.tipTrail[f.index] -= dt;
+      if (this.tipTrail[f.index] <= 0) {
+        this.tipTrail[f.index] = 0.028;
+        const pose = attackPose(f.attack.def, f.attack.elapsed, Math.atan2(f.attack.dirZ, f.attack.dirX));
+        this.spawnInkRipple(
+          f.x + Math.cos(pose.angle) * pose.extension,
+          f.z + Math.sin(pose.angle) * pose.extension,
+          0.55,
+          0.08,
+          0.9,
+          0.5,
+        );
+      }
+    } else {
+      this.tipTrail[f.index] = 0;
     }
 
     // Recovery "cannot act" ring.
@@ -2474,11 +2517,8 @@ export class GameRenderer {
         const dirX = typeof e.dirX === 'number' ? e.dirX : 1;
         const dirZ = typeof e.dirZ === 'number' ? e.dirZ : 0;
         const kind = e.kind as AttackKind | undefined;
-        if (kind === 'push') {
-          this.addArcFlash(x, z, dirX, dirZ, reach, arcDeg, '#2a3436', 0.3, 0.18);
-        } else {
-          this.addArcFlash(x, z, dirX, dirZ, reach, arcDeg, e.color ?? '#3a5a60', 0.55, 0.22);
-        }
+        void kind;
+        void arcDeg;
         this.spawnInkRipple(x, z, 0.72, 0.2, 1.25, 0.95);
         if (reach > 2.4) this.spawnInkBloom(x + dirX * reach * 0.5, z + dirZ * reach * 0.5, 0.4);
         break;
@@ -2518,7 +2558,7 @@ export class GameRenderer {
       case 'block': {
         this.burst(x, y, z, '#a7c9ce', 7, 3.0, 0.55, 6, 0.34, 1.2);
         this.addRing(x, z, '#7fb0b8', 0.25, 0.68, 0.25, 0.5);
-        this.spawnFloat('格挡', x, y + 0.45, z, '#d9f1f4', 0.72);
+        this.spawnFloat(e.exhausted === true ? `力竭格挡 -${Math.round((e.chip as number) ?? 0)}` : '格挡', x, y + 0.45, z, e.exhausted === true ? '#ffd58a' : '#d9f1f4', 0.72);
         this.spawnInkRipple(x, z, 0.8, 0.2, 1.3, 0.95);
         break;
       }
@@ -2538,8 +2578,20 @@ export class GameRenderer {
         this.spawnInkRipple(x, z, 0.85, 0.2, 1.7, 0.95);
         break;
       }
+      case 'blockRecoil': {
+        this.burst(x, y, z, '#ffd58a', 6, 2.6, 0.5, 6, 0.3, 1);
+        this.addRing(x, z, '#d99a55', 0.25, 1.0, 0.3, 0.55);
+        this.spawnFloat('被弹开', x, y + 0.5, z, '#ffd7a0', 0.8);
+        this.spawnInkRipple(x, z, 1, 0.2, 1.5, 1.1);
+        break;
+      }
+      case 'guardStart':
+      case 'guardUp': {
+        this.addRing(x, z, color, 0.2, e.type === 'guardUp' ? 0.7 : 0.45, 0.2, 0.3);
+        break;
+      }
       case 'noStamina': {
-        this.spawnFloat('体力不足', x, 1.95, z, '#ffd58a', 0.8);
+        this.spawnFloat(e.reason === 'throw' ? '力竭 · 无法投掷' : '体力不足', x, 1.95, z, '#ffd58a', 0.8);
         break;
       }
       case 'knifeStick': {

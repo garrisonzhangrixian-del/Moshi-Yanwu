@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "test:e2e": "node scripts/e2e.mjs",
     "test:e2e:online": "node scripts/e2e-online.mjs",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "docs:config": "rolldown scripts/gen-config-doc.ts --format esm --platform node --file .tmp/gen-config-doc.mjs && node .tmp/gen-config-doc.mjs"
   },
   "dependencies": {
     "peerjs": "^1.5.5",
