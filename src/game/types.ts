@@ -17,6 +17,8 @@ export interface FighterControl {
   guardHeld: boolean;
   /** 触屏攻击方式选择：-1 不改变，0/1 = 近战招式序号。 */
   selectAttackMode: number;
+  /** 触屏「远」键轮盘：-1 不改变；盾牌 0 = 弧返，1 = 弹射。 */
+  selectThrowMode: number;
   dodgePressed: boolean;
   interactPressed: boolean;
   pullPressed: boolean;
@@ -35,6 +37,7 @@ export function emptyControl(): FighterControl {
     throwReleased: false,
     guardHeld: false,
     selectAttackMode: -1,
+    selectThrowMode: -1,
     dodgePressed: false,
     interactPressed: false,
     pullPressed: false,
@@ -87,6 +90,11 @@ export interface Fighter {
   guardStartDur: number;
   blockFlash: number;
   ropeZone: RopeZoneState | null;
+  /** 下一次长甩使用绳子的哪一端；长甩后向后跑动积累的额外绳长。 */
+  ropeEnd: 0 | 1;
+  ropeStretch: number;
+  /** 盾撞（持盾冲刺）状态。 */
+  charge: ShieldChargeState | null;
   ropeRetract: number;
   ropePendingX: number;
   ropePendingZ: number;
@@ -105,6 +113,9 @@ export interface AttackState {
   def: AttackDef;
   /** 出招时体力为零：使用力竭版招式（更慢、更轻）。 */
   exhausted: boolean;
+  /** 绳刃长甩：这次出手的是哪一端（0 / 1），以及额外增长的绳长。 */
+  end: 0 | 1;
+  reachBonus: number;
   elapsed: number;
   dirX: number;
   dirZ: number;
@@ -114,12 +125,21 @@ export interface AttackState {
 }
 
 export interface DodgeState {
+  /** 位移速度倍率；绳刃收绳期间的闪避为衰减版（< 1）。 */
+  speedMul: number;
   elapsed: number;
   dirX: number;
   dirZ: number;
   duration: number;
   iframeStart: number;
   iframeEnd: number;
+}
+
+export interface ShieldChargeState {
+  elapsed: number;
+  dirX: number;
+  dirZ: number;
+  hit: boolean;
 }
 
 export interface RopeZoneState {
@@ -135,19 +155,6 @@ export interface RopeZoneState {
 
 export interface BleedStack {
   time: number;
-}
-
-export interface ShieldReturnState {
-  returnSpeed: number;
-  arcTurnRate: number;
-  ricochetTurnRate: number;
-  bounceDelay: number;
-  returnDamage: number;
-  returnKnockback: number;
-  catchRadius: number;
-  /** Straight-throw mode: how long ricochets may continue and how many walls they may hit. */
-  bounceWindow?: number;
-  maxBounces?: number;
 }
 
 export interface Projectile {
@@ -184,12 +191,10 @@ export interface Projectile {
   spinAngle: number;
   hitIds: Set<number>;
   alive: boolean;
-  shield: ShieldReturnState | null;
-  returnDirX: number;
-  returnDirZ: number;
-  bounceTime: number;
+  /** 盾牌飞行：当前水平速度、转向方向（1 逆时针 / -1 顺时针）、已反射次数。 */
+  speed: number;
+  turnSide: number;
   bounceCount: number;
-  returnAge: number;
   color: string;
 }
 

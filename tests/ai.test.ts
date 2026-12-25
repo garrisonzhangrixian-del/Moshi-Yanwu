@@ -1,3 +1,4 @@
+import { AI_PARAMS } from '../src/game/ai';
 import { describe, expect, it } from 'vitest';
 import { Sim } from '../src/game/sim';
 import { AIController } from '../src/game/ai';
@@ -66,5 +67,21 @@ describe('AI can finish matches', () => {
     // Helpful when a failure message is not enough during tuning.
     const nodeProcess = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
     if (nodeProcess?.env?.AI_TEST_VERBOSE) console.log(results.join('\n'));
+  });
+});
+
+
+describe('AI difficulty tiers', () => {
+  it('get faster, more accurate and more opportunistic with each tier', () => {
+    const { easy, normal, hard } = AI_PARAMS;
+    expect(easy.reaction).toBeGreaterThan(normal.reaction);
+    expect(normal.reaction).toBeGreaterThan(hard.reaction);
+    expect(easy.turnRate).toBeLessThan(normal.turnRate);
+    expect(normal.turnRate).toBeLessThan(hard.turnRate);
+    expect(easy.aimError).toBeGreaterThan(hard.aimError);
+    expect(easy.exploit).toBeLessThan(hard.exploit);
+    expect(easy.retreatChance).toBeGreaterThan(hard.retreatChance);
+    expect(easy.guardAny).toBe(false);
+    expect(hard.guardAny).toBe(true);
   });
 });

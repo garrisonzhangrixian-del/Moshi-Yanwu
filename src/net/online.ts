@@ -144,6 +144,7 @@ function sanitizeControl(value: unknown): FighterControl | null {
     interactPressed: bool(record.interactPressed),
     pullPressed: bool(record.pullPressed),
     selectAttackMode: Math.max(-1, Math.min(2, Math.round(finite(record.selectAttackMode, -1)))),
+    selectThrowMode: Math.max(-1, Math.min(1, Math.round(finite(record.selectThrowMode, -1)))),
   };
 }
 

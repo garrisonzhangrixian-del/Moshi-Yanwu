@@ -5,6 +5,8 @@
 import { writeFileSync } from 'node:fs';
 import { WEAPON_DEFS, WEAPON_ORDER, BASE_MOVE_SPEED, DAMAGE_FLOOR, GRAVITY, MAX_KNIVES, type AttackDef, type WeaponId } from '../src/game/weapons';
 import { TUNING } from '../src/game/tuning';
+import { shieldFreeLaps } from '../src/game/shieldFlight';
+import { AI_PARAMS } from '../src/game/ai';
 import { weaponTipOffset, exhaustedAttackDef } from '../src/game/combat';
 import {
   BLEED_DPS, BLEED_TIME, DODGE_COST, DODGE_DURATION, DODGE_IFRAME_END, DODGE_IFRAME_START,
@@ -12,7 +14,10 @@ import {
   ROUND_END_TIME, ROUND_INTRO_TIME, ROUND_TIME, WINS_NEEDED,
 } from '../src/game/types';
 
-const f = (n: number, d = 2) => (Number.isInteger(n) ? String(n) : n.toFixed(d).replace(/0+$/, '').replace(/\.$/, ''));
+const f = (n: number, d = 2) => {
+  const s = n.toFixed(d);
+  return s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s;
+};
 const table = (head: string[], rows: (string | number)[][]) =>
   [`| ${head.join(' | ')} |`, `| ${head.map(() => '---').join(' | ')} |`, ...rows.map((r) => `| ${r.join(' | ')} |`)].join('\n');
 
@@ -28,7 +33,7 @@ const attacks: Array<{ w: WeaponId; def: AttackDef; tag: string }> = [];
 for (const id of ['none', ...WEAPON_ORDER] as WeaponId[]) {
   const d = WEAPON_DEFS[id];
   attacks.push({ w: id, def: d.melee, tag: '主' });
-  if (d.special) attacks.push({ w: id, def: d.special, tag: '副' });
+  if (d.special && id !== 'shield') attacks.push({ w: id, def: d.special, tag: '副' });
 }
 
 const out: string[] = [];
@@ -47,7 +52,11 @@ out.push(`# 墨石演武 · 后端可配置性文档
 | 格挡时序、消耗、反制 | \`src/game/tuning.ts\` | \`TUNING.guard.*\`（单武器覆盖：\`TUNING.guard.byWeapon\`） |
 | 体力为零的惩罚 | \`src/game/tuning.ts\` | \`TUNING.exhausted.*\` |
 | 闪避时长、无敌帧、飞刀插身规则、回合规则 | \`src/game/types.ts\` | 文件末尾的常量 |
-| 联机 STUN / TURN | \`src/net/ice.ts\`、环境变量 | 见第 8 节 |
+| 盾牌盾撞 / 弧返 / 弹射 | \`src/game/tuning.ts\` | \`TUNING.shield.*\`（飞行积分在 \`shieldFlight.ts\`） |
+| 绳刃伸长、收绳闪避 | \`src/game/tuning.ts\` | \`TUNING.rope.*\` |
+| 大幅度动作流血 | \`src/game/tuning.ts\` | \`TUNING.bleed.largeMotion\` |
+| AI 三档强度 | \`src/game/ai.ts\` | \`AI_PARAMS\` |
+| 联机 STUN / TURN | \`src/net/ice.ts\`、环境变量 | 见第 12 节 |
 
 所有数值都集中在上述文件中，没有写死在渲染层或界面里；改完运行 \`npm run check\` 即可验证。
 
@@ -89,7 +98,7 @@ ${table(
   ]),
 )}
 
-「主」= 默认招式，「副」= 按 F（或触屏攻击方式键）切换的招式。某个招式需要例外前摇时，直接把它在 \`weapons.ts\` 里的 \`windup\` 从 \`MELEE_WINDUP\` 改成数字。
+「主」= 默认招式，「副」= 按 F（或触屏「近」键轮盘）切换的招式。盾牌的「盾撞」不是普通招式，见第 8 节。绳刃长甩的攻击距离会随后退跑动最多再增加 ${TUNING.rope.stretch.max} 米（见第 9 节）。某个招式需要例外前摇时，直接把它在 \`weapons.ts\` 里的 \`windup\` 从 \`MELEE_WINDUP\` 改成数字。
 
 ## 3. 投掷：距离、速度、启动与空窗
 
@@ -106,16 +115,16 @@ ${table(
 )}
 
 - 双头绳刃没有整体投掷；「单端长甩」是近战招式（见第 2 节，攻击距离 ${f(WEAPON_DEFS.rope.special!.reach)}）。
-- 盾牌回旋参数（\`shieldReturn\`）：${Object.entries(WEAPON_DEFS.shield.shieldReturn!).map(([k, v]) => `${k}=${v}`).join('，')}。
+- 盾牌的飞行规则（弧返 / 弹射）不使用上表的射程与衰减，见第 8 节。
 - 体力为零时 **无法投掷**（\`TUNING.exhausted.blockThrow\`）。
 
 ## 4. 体力
 
 ${table(['参数', '数值', '说明', '字段'], [
   ['体力上限', TUNING.stamina.max, '旧版 100', 'TUNING.stamina.max'],
-  ['恢复速度', `${TUNING.stamina.regenPerSec} /秒`, '旧版 28 /秒', 'TUNING.stamina.regenPerSec'],
+  ['恢复速度', `${TUNING.stamina.regenPerSec} /秒`, `从 0 回满约 ${f(TUNING.stamina.max / TUNING.stamina.regenPerSec, 1)} 秒（旧版 28 /秒；上一版 14 /秒）`, 'TUNING.stamina.regenPerSec'],
   ['恢复启动延迟', `${TUNING.stamina.regenDelay} 秒`, '最后一次消耗体力之后，等待这么久才开始恢复（闪避、格挡、被格挡都会重置）', 'TUNING.stamina.regenDelay'],
-  ['闪避消耗', DODGE_COST, `闪避 ${DODGE_DURATION} 秒，无敌帧 ${DODGE_IFRAME_START}~${DODGE_IFRAME_END} 秒`, 'TUNING.stamina.dodgeCost'],
+  ['闪避消耗', DODGE_COST, `闪避 ${DODGE_DURATION} 秒，无敌帧 ${DODGE_IFRAME_START}~${DODGE_IFRAME_END} 秒。**体力大于 0 就能闪避**：不足时把剩余体力全部花掉`, 'TUNING.stamina.dodgeCost'],
   ['近战出手消耗', TUNING.stamina.meleeCost, '默认 0', 'TUNING.stamina.meleeCost'],
   ['投掷消耗', TUNING.stamina.throwCost, '默认 0', 'TUNING.stamina.throwCost'],
   ['「体力为零」判定阈值', TUNING.stamina.zeroEpsilon, '≤ 该值即视为力竭；调大可让「低体力」也触发惩罚', 'TUNING.stamina.zeroEpsilon'],
@@ -183,7 +192,84 @@ ${table(['参数', '数值', '字段（types.ts）'], [
   ['流血', `${BLEED_DPS} /秒 × ${BLEED_TIME} 秒（可叠加）`, 'BLEED_DPS / BLEED_TIME'],
 ])}
 
-## 8. 联机与 TURN（跨网络联机）
+## 8. 盾牌
+
+### 盾撞（持盾冲刺）
+选择盾牌的「副招」后按住攻击键：持盾向前冲刺，期间**转向很慢**、**体力消耗很快**；撞到对手（盾面碰撞体，且冲刺速度够快）造成伤害并击退，随后结束冲刺并进入收招。被对手格挡会被击退并损失体力（同近战）。
+
+${table(['参数', '数值', '字段'], [
+  ['冲刺速度', `${TUNING.shield.charge.speed} 米/秒`, 'TUNING.shield.charge.speed'],
+  ['最长冲刺时间', `${TUNING.shield.charge.maxTime} 秒`, 'maxTime'],
+  ['冲刺转向速度', `${TUNING.shield.charge.turnRate} 弧度/秒（约 ${f((TUNING.shield.charge.turnRate * 180) / Math.PI, 0)}°/秒）`, 'turnRate'],
+  ['冲刺体力消耗', `${TUNING.shield.charge.staminaPerSec} /秒`, `staminaPerSec（持续格挡仅 ${TUNING.guard.drainPerSec} /秒）`],
+  ['盾面碰撞', `向前 ${TUNING.shield.charge.reach} 米，半径 ${TUNING.shield.charge.hitRadius} 米`, 'reach / hitRadius'],
+  ['伤害 / 受击硬直', `${TUNING.shield.charge.damage} / ${TUNING.shield.charge.hitStun} 秒`, 'damage / hitStun'],
+  ['击退', `${TUNING.shield.charge.knockSpeed} × ${TUNING.shield.charge.knockTime}`, 'knockSpeed × knockTime'],
+  ['冲刺后收招', `${TUNING.shield.charge.recover} 秒`, 'recover'],
+])}
+
+体力为零时不能发起盾撞。
+
+### 掷盾：弧返与弹射是两种攻击方式
+盾牌**横向**飞出（盘面朝上，像飞盘一样旋转），出手后**不会追踪玩家**，由飞行规则决定轨迹。键盘按 Q 切换，触屏在「远」键轮盘里选。
+
+${table(['', '弧返', '弹射'], [
+  ['飞行速度', TUNING.shield.arc.speed, TUNING.shield.ricochet.speed],
+  ['轨迹', `先向外划弧，曲率逐渐增大，进入半径 ${TUNING.shield.arc.radius} 米的正圆（入圆距离常数 ${TUNING.shield.arc.entryDistance} 米）`, '直线'],
+  ['高度下降', `${TUNING.shield.arc.descent} 米/秒`, `${TUNING.shield.ricochet.descent} 米/秒`],
+  ['自由飞行圈数（出手高度 1.08）', `${f(shieldFreeLaps(1.08), 2)} 圈（高度决定圈数：高度 0.7 时 ${f(shieldFreeLaps(0.7), 2)} 圈）`, '—'],
+  ['折射条件', `速度 ≥ ${TUNING.shield.arc.bounce.minSpeed} 且高度 ≥ ${TUNING.shield.arc.bounce.minHeight}`, `速度 ≥ ${TUNING.shield.ricochet.bounce.minSpeed} 且高度 ≥ ${TUNING.shield.ricochet.bounce.minHeight}`],
+  ['每次折射保留（速度 / 高度）', `${TUNING.shield.arc.bounce.speedKeep} / ${TUNING.shield.arc.bounce.heightKeep}`, `${TUNING.shield.ricochet.bounce.speedKeep} / ${TUNING.shield.ricochet.bounce.heightKeep}`],
+  ['最多折射次数', TUNING.shield.arc.bounce.max, TUNING.shield.ricochet.bounce.max],
+])}
+
+- 碰到墙、石柱、对手都会折射；不满足折射条件（太慢或太低）则直接落地，之后可拾取。
+- **速度越慢伤害越低**：伤害 = 满伤害 × clamp(速度 ÷ ${TUNING.shield.flight.refSpeed}, ${TUNING.shield.flight.damageFloor}, 1)。
+- 落地高度 ${TUNING.shield.flight.groundHeight} 米；速度低于 ${TUNING.shield.flight.minSpeed} 直接落地。
+- **击落**：飞行速度低于 ${TUNING.shield.flight.knockdownSpeed} 时，任何人用格挡（盾牌在身前）或判定中的武器碰到它，都会把它击落到地上。
+- 主人在出手 ${TUNING.shield.flight.catchDelay} 秒后，只要盾牌飞到身边 ${TUNING.shield.flight.catchRadius} 米内就会接住（不会自动飞回手）。
+
+## 9. 双头绳刃
+
+- 持握时两端的刀都可见，绳子带重力下垂、有弹性；长甩时一端飞出，**每次长甩交替使用两端**（\`ropeEnd\`）。
+- **绳长可增长**：长甩期间向后跑动，绳子每跑 1 米增长 ${TUNING.rope.stretch.gainPerMeter} 米，最多额外 ${TUNING.rope.stretch.max} 米；不甩时每秒回缩 ${TUNING.rope.stretch.decayPerSec} 米。额外长度直接加到攻击距离上。
+- **收绳**（长甩的收招）期间仍可移动（有衰减，见第 1 节的阶段倍率），也可以闪避，但闪避距离与速度 × ${TUNING.rope.recallDodgeMul}。
+- 绳长达到极限的 ${TUNING.rope.swingFollowAt * 100}% 以上时，绳头滞后跟随挥动（视觉）；收绳时绳子松弛波动。
+- 持握下垂长度（视觉）${TUNING.rope.idleLength} 米。
+
+## 10. 流血
+
+大幅度动作命中会附加流血（每层 ${BLEED_DPS} /秒 × ${BLEED_TIME} 秒，可叠加）。判定（\`TUNING.bleed.largeMotion\`）：
+
+${table(['参数', '数值', '说明'], [
+  ['总开关', TUNING.bleed.largeMotion.enabled ? '开' : '关', 'enabled'],
+  ['最小摆幅', `${TUNING.bleed.largeMotion.minArcDeg}°`, 'minArcDeg'],
+  ['最小末端均速', `${TUNING.bleed.largeMotion.minTipSpeed} 米/秒`, 'minTipSpeed：力竭时挥得慢，不会流血'],
+  ['无视摆幅也流血的类型', TUNING.bleed.largeMotion.alsoKinds.join('、'), 'alsoKinds'],
+  ['每次叠加 / 上限', `${TUNING.bleed.largeMotion.stacks} / ${TUNING.bleed.largeMotion.maxStacks}`, 'stacks / maxStacks'],
+])}
+
+当前会流血的招式：${attacks.filter(({ def }) => TUNING.bleed.largeMotion.alsoKinds.includes(def.kind) || (def.arcDeg >= TUNING.bleed.largeMotion.minArcDeg && tipSpeed(def) >= TUNING.bleed.largeMotion.minTipSpeed)).map(({ w, def }) => `${WEAPON_DEFS[w].name}·${def.label}`).join('、')}。
+
+## 11. AI 强度
+
+${table(['参数', '入门', '武者', '宗师', '说明'], [
+  ['反应延迟（秒）', AI_PARAMS.easy.reaction, AI_PARAMS.normal.reaction, AI_PARAMS.hard.reaction, '看到威胁后多久才开始闪避 / 格挡'],
+  ['转向速度（弧度/秒）', AI_PARAMS.easy.turnRate, AI_PARAMS.normal.turnRate, AI_PARAMS.hard.turnRate, '瞄准与朝向不再瞬间锁定玩家'],
+  ['瞄准误差', AI_PARAMS.easy.aimError, AI_PARAMS.normal.aimError, AI_PARAMS.hard.aimError, ''],
+  ['闪避概率', AI_PARAMS.easy.dodgeChance, AI_PARAMS.normal.dodgeChance, AI_PARAMS.hard.dodgeChance, ''],
+  ['格挡概率', AI_PARAMS.easy.guardChance, AI_PARAMS.normal.guardChance, AI_PARAMS.hard.guardChance, ''],
+  ['出手意愿', AI_PARAMS.easy.willing, AI_PARAMS.normal.willing, AI_PARAMS.hard.willing, '满足出手条件时实际出手的概率'],
+  ['出手后后撤概率', AI_PARAMS.easy.retreatChance, AI_PARAMS.normal.retreatChance, AI_PARAMS.hard.retreatChance, '给玩家反击空间'],
+  ['后撤时长（秒）', AI_PARAMS.easy.retreatTime, AI_PARAMS.normal.retreatTime, AI_PARAMS.hard.retreatTime, ''],
+  ['抓空窗压制概率', AI_PARAMS.easy.exploit, AI_PARAMS.normal.exploit, AI_PARAMS.hard.exploit, '玩家收招 / 硬直时'],
+  ['任意武器格挡', AI_PARAMS.easy.guardAny ? '是' : '否（仅盾牌）', AI_PARAMS.normal.guardAny ? '是' : '否', AI_PARAMS.hard.guardAny ? '是' : '否', ''],
+  ['姿态权重：逼近/绕圈/诱敌/游走', AI_PARAMS.easy.stanceWeights.join(' / '), AI_PARAMS.normal.stanceWeights.join(' / '), AI_PARAMS.hard.stanceWeights.join(' / '), ''],
+])}
+
+AI 会在「逼近 / 绕圈 / 诱敌（原地等待并举架）/ 后撤 / 游走」几种姿态间切换，不会一直贴着玩家、一直面朝玩家；越高档越会抓你的收招空窗，越低档越容易被绕后。
+
+## 12. 联机与 TURN（跨网络联机）
 
 **现象**：只有同一网络才能联机。
 **原因（推断，未在你的网络上复现）**：WebRTC 直连失败时必须走 TURN 中继。旧版没有显式配置，只依赖 PeerJS 的默认值，即 Google STUN 加一组 PeerJS 社区 TURN（只有 UDP 3478，不保证可用）。双方在不同运营商 / 对称 NAT / 封 UDP 的网络里（手机移动网络、校园网、公司网）就连不上。
@@ -201,20 +287,24 @@ ${table(['参数', '数值', '字段（types.ts）'], [
 
 排查：两端分别用不同网络（例如一端手机热点）打开游戏，浏览器控制台应出现「联机路径：中继（TURN）」；若始终连不上，说明 TURN 凭证不可用或被网络封锁（可加 TCP 443 / TLS 的 TURN 地址）。
 
-## 9. 触屏操作映射
+## 13. 触屏操作与设置
 
 | 操作 | 触屏 | 键鼠 |
 | --- | --- | --- |
-| 移动 | 左半屏浮动摇杆 | WASD |
-| 攻击 / 投掷 | 「击」键（选了「投掷」方式则变为「掷」，按住瞄准、松开出手） | 左键 / 右键 |
-| 格挡 | 「挡」键，按住保持 | Shift |
+| 移动 / 朝向 | 左半屏浮动摇杆（朝向跟随移动方向，**不锁定对手**） | WASD / 鼠标 |
+| 攻击 | 右下「攻击」键；**按住并拖动，拖动的方向就是攻击方向**（不拖动则朝当前朝向） | 左键 |
+| 切换近 / 远 | 「近」「远」键点按；当前类别高亮，「攻击」键按当前类别出招（远类 = 投掷，松手出手） | 左键 / 右键 |
+| 切换具体方式 | **长按「近」或「远」弹出轮盘，手指滑到选项上松手**（该类只有一种方式时无轮盘）：近 = 各近战招式；远 = 盾牌的弧返 / 弹射 | F / Q |
+| 格挡 | 「挡」键按住保持 | Shift |
 | 闪避 | 「闪」键 | 空格 |
-| 切换攻击方式 | **按住「式」键**，手指移到某个选项上松手：近战招式 / 投掷 /（盾牌）弧返⇄弹射 | F / Q |
-| 拔刀 | 身上有飞刀时出现「拔」键 | R |
-| 拾取 | 附近有可拾取物时出现「拾」键 | E |
+| 拔刀 / 拾取 | 身上有飞刀 / 附近有可拾取物时出现「拔」「拾」键 | R / E |
 | 暂歇 | 顶部中间「Ⅱ」 | Esc |
+| 设置 | 右上角「⚙」 | 同左 |
 
-触屏瞄准自动朝向对手。竖屏会显示「请将手机横屏」。
+设置面板：
+- **全屏模式**：一直全屏 / 对战时全屏 / 不全屏（电脑、手机通用）。浏览器要求全屏必须由点击触发，所以进入游戏后点一下屏幕才会生效；按 Esc 或系统手势退出后，再点一下重新进入。iPhone 的 Safari 不支持网页全屏，请「添加到主屏幕」后从图标打开。
+- **自定义布局**：拖动每个按键到顺手的位置，滑块调整整体大小，「重置」恢复默认；保存在本机。
+- 已禁止双击放大、双指缩放和长按菜单。竖屏会显示「请将手机横屏」。
 `);
 
 writeFileSync(new URL('../CONFIG.md', import.meta.url), out.join('\n'));

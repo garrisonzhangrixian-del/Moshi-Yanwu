@@ -18,7 +18,7 @@ import {
   type AttackKind,
   type WeaponId,
 } from '../game/weapons';
-import { attackPose } from '../game/combat';
+import { attackPose, effectiveReachDef } from '../game/combat';
 import { TUNING, guardTuning, isExhausted } from '../game/tuning';
 import type { Fighter, Pickup, Projectile, SimEvent } from '../game/types';
 import type { Sim } from '../game/sim';
@@ -1388,6 +1388,7 @@ export class GameRenderer {
 
   /** 举架程度 0..1：启动期上升，生效期为 1，放下期下降。 */
   private guardRaise(f: Fighter): number {
+    if (f.charge) return 1;
     if (f.guardPhase === 'startup') {
       const p = clamp(f.guardTimer / Math.max(0.01, f.guardStartDur), 0, 1);
       return easeOutCubic(p);
@@ -1454,7 +1455,7 @@ export class GameRenderer {
       }
       const guardRaise = this.guardRaise(f);
       if (guardRaise > 0) {
-        bodyX = 0.07 * guardRaise;
+        bodyX = (f.charge ? 0.22 : 0.07) * guardRaise;
         bodyY -= 0.055 * guardRaise;
       }
 
@@ -1512,7 +1513,6 @@ export class GameRenderer {
         mz += 0.2 * guardRaise;
         my += 0.045 * guardRaise;
         mrx = lerp(-0.08, -0.16, guardRaise);
-        mry = 0.85 * guardRaise;
       } else if (f.throwHeld) {
         mz -= 0.08;
         mrx = -0.14;
@@ -1541,7 +1541,7 @@ export class GameRenderer {
     for (const [id, group] of actor.weapons) {
       let visible = id === f.weapon && !isDead;
       if (f.weapon === 'knives' && f.ammo <= 0) visible = false;
-      if (f.weapon === 'rope' && f.attack && f.attack.def.kind === 'lash') visible = false;
+      if (f.weapon === 'rope' && (!f.attack || f.attack.def.kind === 'lash')) visible = false;
       group.visible = visible;
     }
 
@@ -1572,13 +1572,21 @@ export class GameRenderer {
       actor.guardArc.geometry = this.getSectorGeometry(deg);
       actor.guardArc.visible = true;
       actor.guardArc.position.set(f.x, 0.041, f.z);
-      actor.guardArc.rotation.y = yaw;
+      actor.guardArc.rotation.y = Math.atan2(f.facingX, f.facingZ);
       actor.guardArc.scale.set(1.12, 1, 1.0);
       const live = f.guardPhase === 'active' ? 0.14 + 0.04 * Math.sin(t * 4.5) : 0.07 * raiseForArc;
       actor.guardMat.opacity = live;
       actor.guardMat.color.set(isExhausted(f.stamina) ? 0xd99a55 : 0x7fb0b8);
     } else {
       actor.guardArc.visible = false;
+    }
+
+    if (alive && f.charge) {
+      this.tipTrail[f.index] -= dt;
+      if (this.tipTrail[f.index] <= 0) {
+        this.tipTrail[f.index] = 0.04;
+        this.spawnInkRipple(f.x - f.charge.dirX * 0.4, f.z - f.charge.dirZ * 0.4, 0.9, 0.12, 1.1, 0.8);
+      }
     }
 
     // 近战：墨痕只跟随「正在运动的武器末端」，不再显示整段攻击范围。
@@ -1642,10 +1650,17 @@ export class GameRenderer {
     }
   }
 
+  private ropeTip = new WeakMap<ActorVisual, { x: number; y: number; z: number }>();
+
+  /**
+   * 双头绳刃的绳子：持握时两端下垂（可见两把刀，绳子有重力和弹性）；
+   * 长甩时一端飞出，伸长到极限时绳头会滞后跟随挥动；收绳时绳子松弛、波动。
+   */
   private updateRopeVisuals(actor: ActorVisual, f: Fighter, dt: number): void {
     actor.ropeZoneGroup.visible = false;
-    const lash = f.alive && f.attack && f.attack.def.kind === 'lash' ? f.attack : null;
-    if (!lash) {
+    const hasRope = f.alive && f.weapon === 'rope';
+    const sweeping = !!f.attack && f.attack.def.kind === 'sweep';
+    if (!hasRope || sweeping) {
       actor.ropeWorld.visible = false;
       actor.ropeWasLash = false;
       actor.ropeBladeA.visible = false;
@@ -1653,24 +1668,43 @@ export class GameRenderer {
       for (const seg of actor.ropeSegments) seg.visible = false;
       return;
     }
-
-    const handX = f.x + f.facingX * 0.24;
+    const lash = f.attack && f.attack.def.kind === 'lash' ? f.attack : null;
+    const side = lash && lash.end === 1 ? -1 : 1;
+    const perpX = -f.facingZ;
+    const perpZ = f.facingX;
+    const handX = f.x + f.facingX * 0.24 + perpX * 0.13 * side;
     const handY = 1.0;
-    const handZ = f.z + f.facingZ * 0.24;
-    const def = lash.def;
-    const aimAngle = Math.atan2(lash.dirZ, lash.dirX);
-    const pose = attackPose(def, lash.elapsed, aimAngle);
-    const len = Math.max(0.1, pose.extension);
-    let tipX = f.x + Math.cos(pose.angle) * len;
-    let tipZ = f.z + Math.sin(pose.angle) * len;
-    // Rope head stops against stone cover instead of visually passing through it.
-    const obstruction = segmentAnyHit(f.x, f.z, tipX, tipZ, 0.18);
-    if (obstruction) {
-      tipX = f.x + (tipX - f.x) * obstruction.t;
-      tipZ = f.z + (tipZ - f.z) * obstruction.t;
+    const handZ = f.z + f.facingZ * 0.24 + perpZ * 0.13 * side;
+
+    let tipX = handX;
+    let tipY = handY;
+    let tipZ = handZ;
+    let slack = 1.085;
+    let swingLag = 0;
+    if (lash) {
+      const def = effectiveReachDef(lash.def, lash.reachBonus);
+      const aimAngle = Math.atan2(lash.dirZ, lash.dirX);
+      const pose = attackPose(def, lash.elapsed, aimAngle);
+      const len = Math.max(0.1, pose.extension);
+      tipX = f.x + Math.cos(pose.angle) * len;
+      tipZ = f.z + Math.sin(pose.angle) * len;
+      // 绳头碰到石柱就停住，不穿模。
+      const obstruction = segmentAnyHit(f.x, f.z, tipX, tipZ, 0.18);
+      if (obstruction) {
+        tipX = f.x + (tipX - f.x) * obstruction.t;
+        tipZ = f.z + (tipZ - f.z) * obstruction.t;
+      }
+      const activeT = clamp((lash.elapsed - def.windup) / def.active, 0, 1);
+      tipY = handY + Math.sin(activeT * Math.PI) * 0.1;
+      // 收绳阶段：绳子松弛、波动（有弹性，不是一条直线）。
+      if (lash.elapsed > def.windup + def.active) {
+        const rp = clamp((lash.elapsed - def.windup - def.active) / Math.max(0.01, def.recovery), 0, 1);
+        slack += 0.32 * Math.sin(rp * Math.PI) + 0.1 * rp;
+      }
+      // 伸长到接近极限：绳头滞后，跟随玩家的摆动。
+      const ratio = clamp(lash.reachBonus / TUNING.rope.stretch.max, 0, 1);
+      if (ratio >= TUNING.rope.swingFollowAt) swingLag = 1;
     }
-    const activeT = clamp((lash.elapsed - def.windup) / def.active, 0, 1);
-    const tipY = handY + Math.sin(activeT * Math.PI) * 0.1;
 
     actor.ropeWorld.visible = true;
     actor.ropeBladeA.visible = true;
@@ -1678,18 +1712,31 @@ export class GameRenderer {
 
     const joints = actor.ropeJoints;
     const count = joints.length;
+    const idleLen = TUNING.rope.idleLength;
     if (!actor.ropeWasLash) {
       for (let i = 0; i < count; i++) {
         const t = i / (count - 1);
         const j = joints[i];
-        j.x = lerp(handX, tipX, t);
-        j.y = lerp(handY, tipY, t);
-        j.z = lerp(handZ, tipZ, t);
+        j.x = handX;
+        j.y = handY - t * idleLen * 0.9;
+        j.z = handZ;
         j.ox = j.x;
         j.oy = j.y;
         j.oz = j.z;
       }
       actor.ropeWasLash = true;
+      this.ropeTip.set(actor, { x: tipX, y: tipY, z: tipZ });
+    }
+    if (lash) {
+      const sm = this.ropeTip.get(actor) ?? { x: tipX, y: tipY, z: tipZ };
+      const k = swingLag ? Math.min(1, dt * 9) : Math.min(1, dt * 40);
+      sm.x += (tipX - sm.x) * k;
+      sm.y += (tipY - sm.y) * k;
+      sm.z += (tipZ - sm.z) * k;
+      this.ropeTip.set(actor, sm);
+      tipX = sm.x;
+      tipY = sm.y;
+      tipZ = sm.z;
     }
 
     const step = Math.min(Math.max(dt, 0), 0.033);
@@ -1703,20 +1750,38 @@ export class GameRenderer {
         j.oy = j.y;
         j.oz = j.z;
         j.x += vx;
-        j.y += vy - 12 * step * step;
+        j.y += vy - (lash ? 12 : 22) * step * step;
         j.z += vz;
         j.y = Math.max(0.08, j.y);
       }
+      if (!lash) {
+        const e = joints[count - 1];
+        const vx = (e.x - e.ox) * 0.93;
+        const vy = (e.y - e.oy) * 0.93;
+        const vz = (e.z - e.oz) * 0.93;
+        e.ox = e.x;
+        e.oy = e.y;
+        e.oz = e.z;
+        e.x += vx;
+        e.y = Math.max(0.1, e.y + vy - 22 * step * step);
+        e.z += vz;
+      }
     }
+    const pinTip = (): void => {
+      if (!lash) return;
+      joints[count - 1].x = tipX;
+      joints[count - 1].y = tipY;
+      joints[count - 1].z = tipZ;
+    };
     joints[0].x = handX;
     joints[0].y = handY;
     joints[0].z = handZ;
-    joints[count - 1].x = tipX;
-    joints[count - 1].y = tipY;
-    joints[count - 1].z = tipZ;
+    pinTip();
 
     const straight = Math.hypot(tipX - handX, tipY - handY, tipZ - handZ);
-    const targetLength = Math.max(0.04, (straight / (count - 1)) * 1.085);
+    const targetLength = lash
+      ? Math.max(0.04, (straight / (count - 1)) * slack)
+      : idleLen / (count - 1);
     for (let iter = 0; iter < 4; iter++) {
       for (let i = 0; i < count - 1; i++) {
         const a = joints[i];
@@ -1727,8 +1792,9 @@ export class GameRenderer {
         const d = Math.hypot(dx, dy, dz);
         if (d < 0.0001) continue;
         const diff = (d - targetLength) / d;
-        const wa = i === 0 ? 0 : i + 1 === count - 1 ? 1 : 0.5;
-        const wb = i === 0 ? 1 : i + 1 === count - 1 ? 0 : 0.5;
+        const tipPinned = !!lash;
+        const wa = i === 0 ? 0 : tipPinned && i + 1 === count - 1 ? 1 : 0.5;
+        const wb = i === 0 ? 1 : tipPinned && i + 1 === count - 1 ? 0 : 0.5;
         a.x += dx * diff * wa;
         a.y += dy * diff * wa;
         a.z += dz * diff * wa;
@@ -1739,11 +1805,13 @@ export class GameRenderer {
       joints[0].x = handX;
       joints[0].y = handY;
       joints[0].z = handZ;
-      joints[count - 1].x = tipX;
-      joints[count - 1].y = tipY;
-      joints[count - 1].z = tipZ;
+      pinTip();
     }
 
+    const endJ = joints[count - 1];
+    tipX = endJ.x;
+    tipY = endJ.y;
+    tipZ = endJ.z;
     for (let i = 0; i < count - 1; i++) {
       const a = joints[i];
       const b = joints[i + 1];
@@ -1815,6 +1883,8 @@ export class GameRenderer {
     const palette = makeWeaponPalette(this.sharedMats, p.color);
     const root = new THREE.Group();
     const centered = buildCenteredWeaponGroup(p.weapon, palette);
+    // 盾牌飞出时是横向的（盘面朝上，像飞盘一样旋转），不是竖着的。
+    if (p.mode === 'shield') centered.rotation.x = -Math.PI / 2;
     root.add(centered);
     this.scene.add(root);
 
@@ -1880,7 +1950,7 @@ export class GameRenderer {
     const baseYaw = Math.atan2(p.dirX, p.dirZ);
     const spin = p.spin ? this.time * 15 + p.id * 1.7 : 0;
     v.root.rotation.y = baseYaw + spin;
-    v.root.rotation.z = p.phase === 'returning' ? Math.sin(this.time * 11 + p.id) * 0.12 : 0;
+    v.root.rotation.z = p.mode === 'shield' ? p.turnSide * 0.16 : 0;
 
     v.shadow.position.set(p.x, 0.032, p.z);
     const height = Math.max(0, p.y);
@@ -2585,6 +2655,26 @@ export class GameRenderer {
         this.spawnInkRipple(x, z, 1, 0.2, 1.5, 1.1);
         break;
       }
+      case 'shieldKnockdown': {
+        this.burst(x, y, z, '#ffd58a', 8, 3, 0.5, 6, 0.3, 1);
+        this.addRing(x, z, '#ffd58a', 0.3, 1.1, 0.3, 0.6);
+        this.spawnFloat(e.reason === 'guard' ? '格挡击落' : '击落', x, y + 0.5, z, '#ffd7a0', 0.8);
+        break;
+      }
+      case 'chargeStart': {
+        this.addRing(x, z, color, 0.3, 1.4, 0.3, 0.5);
+        this.spawnFloat('盾撞', x, 1.9, z, '#d9f1f4', 0.8);
+        break;
+      }
+      case 'chargeEnd': {
+        this.spawnInkRipple(x, z, 1.4, 0.25, 1.6, 1.2);
+        break;
+      }
+      case 'bleedStart': {
+        this.burst(x, y, z, '#b3261e', 7, 2.4, 0.5, 5, 0.25, 1);
+        this.spawnFloat(`流血 ×${(e.stacks as number) ?? 1}`, x, y + 0.7, z, '#ff8f86', 0.85);
+        break;
+      }
       case 'guardStart':
       case 'guardUp': {
         this.addRing(x, z, color, 0.2, e.type === 'guardUp' ? 0.7 : 0.45, 0.2, 0.3);
@@ -2656,10 +2746,6 @@ export class GameRenderer {
         this.addRing(x, z, '#ffb347', 0.22, 0.75, 0.24, 0.48);
         this.spawnInkRipple(x, z, 0.9, 0.22, 1.5, 1.0);
         this.addShake(0.075);
-        break;
-      }
-      case 'shieldReturnStart': {
-        this.burst(x, y, z, e.mode === 'ricochet' ? '#ffb347' : color, 5, 1.6, 0.3, 3, 0.25, 0.7);
         break;
       }
       case 'shieldCatch': {

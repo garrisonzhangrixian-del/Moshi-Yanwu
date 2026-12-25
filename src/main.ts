@@ -15,6 +15,9 @@ import { GameRenderer } from './render/renderer';
 import { GameUI, type StartConfig } from './ui';
 import { GameAudio } from './audio';
 import { TouchControls } from './touch';
+import { SettingsPanel } from './settingsPanel';
+import { FullscreenController, loadSettings } from './settings';
+import { installMobileGuards } from './mobileGuards';
 import { OnlineSession, type OnlineLoadout } from './net/online';
 import { applyNetSnapshot, createNetSnapshot, type NetSnapshot } from './net/snapshot';
 
@@ -59,11 +62,17 @@ function main(): void {
   const sim = new Sim();
   const renderer = new GameRenderer(canvas);
   const input = new InputManager(canvas, (clientX, clientY) => renderer.screenToGround(clientX, clientY));
+  loadSettings();
+  installMobileGuards();
   const touch = new TouchControls(document.getElementById('app') ?? document.body);
-  input.attachTouch(touch, () => {
-    const opp = sim.fighters[netMode === 'guest' ? 0 : 1];
-    return opp.alive ? { x: opp.x, z: opp.z } : null;
+  const fsController = new FullscreenController();
+  new SettingsPanel(document.getElementById('app') ?? document.body, touch, fsController);
+  // 浏览器要求全屏由用户手势触发：每次点击 / 触摸都重试一次（「一直全屏」「对战时全屏」）。
+  window.addEventListener('pointerdown', () => fsController.onGesture(), true);
+  window.addEventListener('moshi-settings-open', () => {
+    if (appMode === 'playing' && netMode === 'local' && !paused && sim.state.phase !== 'matchEnd') pauseGame();
   });
+  input.attachTouch(touch);
   const ai = new AIController();
   const audio = new GameAudio();
   let ui: GameUI;
@@ -279,7 +288,7 @@ function main(): void {
 
   function sampleGuestInput(): FighterControl {
     const local = sim.fighters[1];
-    const control = input.getControl(local.x + local.facingX * 4, local.z + local.facingZ * 4);
+    const control = input.getControl(local.x + local.facingX * 4, local.z + local.facingZ * 4, local.x, local.z);
     lastGuestControl = control;
     online?.sendInput(control);
     return control;
@@ -430,7 +439,7 @@ function main(): void {
             syncInputEnabled();
             const p = sim.fighters[0];
             const human = useHumanInput
-              ? input.getControl(p.x + p.facingX * 4, p.z + p.facingZ * 4)
+              ? input.getControl(p.x + p.facingX * 4, p.z + p.facingZ * 4, p.x, p.z)
               : emptyControl();
             const opponent =
               netMode === 'host'
@@ -554,7 +563,7 @@ function main(): void {
             }
             syncInputEnabled();
             const p = sim.fighters[0];
-            const humanControl = input.getControl(p.x + p.facingX * 4, p.z + p.facingZ * 4);
+            const humanControl = input.getControl(p.x + p.facingX * 4, p.z + p.facingZ * 4, p.x, p.z);
             const opponentControl =
               netMode === 'host'
                 ? online?.takeInput() ?? defaultGuestControl()
@@ -591,17 +600,18 @@ function main(): void {
       local.throwHeld = lastGuestControl.throwHeld;
       local.aimHeld = lastGuestControl.throwHeld;
     }
+    fsController.setPlaying(appMode === 'playing');
     {
       const humanIdx = netMode === 'guest' ? 1 : 0;
       const hf = sim.fighters[humanIdx];
-      touch.setVisible(appMode === 'playing' && !paused && !ui.isOnlineQuitOpen() && sim.state.phase !== 'matchEnd');
+      touch.setVisible(touch.isEditing || (appMode === 'playing' && !paused && !ui.isOnlineQuitOpen() && sim.state.phase !== 'matchEnd'));
       touch.setContext({
         weapon: hf.weapon,
         ammo: hf.ammo,
         attackModeIndex: hf.attackModeIndex,
+        shieldMode: hf.shieldMode,
         stuckKnives: hf.stuckKnives,
         canPickup: sim.pickups.some((pk) => Math.hypot(pk.x - hf.x, pk.z - hf.z) < 1.45),
-        shieldModeLabel: getShieldModeLabel(hf.shieldMode),
       });
     }
     renderer.aimPreviewEnabled = appMode === 'playing' && !paused && sim.state.phase === 'active';

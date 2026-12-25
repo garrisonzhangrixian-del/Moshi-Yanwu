@@ -238,6 +238,8 @@ function buildSpear(palette: WeaponPalette): THREE.Group {
   tasselTail.rotation.x = -Math.PI / 2;
   tasselTail.position.z = 2.5;
   g.add(tasselTail);
+  // 缩减长枪建模：整体更短更细（与新的攻击距离 3.3 匹配）。
+  g.scale.set(0.82, 0.82, 0.74);
   return g;
 }
 

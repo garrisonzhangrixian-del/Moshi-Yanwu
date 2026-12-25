@@ -133,6 +133,7 @@ describe('online snapshot', () => {
       dirX: 1,
       dirZ: 0,
       duration: 0.24,
+      speedMul: 1,
       iframeStart: 0.05,
       iframeEnd: 0.2,
     };

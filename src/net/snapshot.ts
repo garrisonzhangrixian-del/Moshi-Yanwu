@@ -1,4 +1,5 @@
 import type {
+  ShieldChargeState,
   AttackState,
   BleedStack,
   DodgeState,
@@ -16,6 +17,8 @@ import { exhaustedAttackDef } from '../game/combat';
 interface AttackSnapshot {
   defId: string;
   exhausted: boolean;
+  end: 0 | 1;
+  reachBonus: number;
   elapsed: number;
   dirX: number;
   dirZ: number;
@@ -23,7 +26,8 @@ interface AttackSnapshot {
   isSpecial: boolean;
 }
 
-export type FighterSnapshot = Omit<Fighter, 'attack' | 'dodge' | 'ropeZone' | 'bleedStacks'> & {
+export type FighterSnapshot = Omit<Fighter, 'attack' | 'dodge' | 'ropeZone' | 'bleedStacks' | 'charge'> & {
+  charge: ShieldChargeState | null;
   attack: AttackSnapshot | null;
   dodge: DodgeState | null;
   ropeZone: RopeZoneState | null;
@@ -56,13 +60,16 @@ export function createNetSnapshot(sim: Sim, events: SimEvent[] = []): NetSnapsho
       config: state.config ? { ...state.config } : null,
     },
     fighters: sim.fighters.map((fighter) => {
-      const { attack, dodge, ropeZone, bleedStacks, ...rest } = fighter;
+      const { attack, dodge, ropeZone, bleedStacks, charge, ...rest } = fighter;
       return {
         ...rest,
+        charge: charge ? { ...charge } : null,
         attack: attack
           ? {
               defId: attack.def.id,
               exhausted: attack.exhausted,
+              end: attack.end,
+              reachBonus: attack.reachBonus,
               elapsed: attack.elapsed,
               dirX: attack.dirX,
               dirZ: attack.dirZ,
@@ -78,10 +85,7 @@ export function createNetSnapshot(sim: Sim, events: SimEvent[] = []): NetSnapsho
     projectiles: sim.projectiles.map((projectile) => {
       const { hitIds, ...rest } = projectile;
       void hitIds;
-      return {
-        ...rest,
-        shield: rest.shield ? { ...rest.shield } : null,
-      };
+      return { ...rest };
     }),
     pickups: sim.pickups.map((pickup) => ({ ...pickup })),
     events: events.map((event) => ({ ...event })),
@@ -100,7 +104,7 @@ export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
   for (const saved of snapshot.fighters) {
     if (saved.index !== 0 && saved.index !== 1) continue;
     const fighter = sim.fighters[saved.index];
-    const { attack, dodge, ropeZone, bleedStacks, ...rest } = saved;
+    const { attack, dodge, ropeZone, bleedStacks, charge, ...rest } = saved;
     Object.assign(fighter, rest);
 
     const attackDef = attack ? ATTACK_DEFS.get(attack.defId) : undefined;
@@ -109,6 +113,8 @@ export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
         ? {
             def: attack.exhausted ? exhaustedAttackDef(attackDef) : attackDef,
             exhausted: attack.exhausted === true,
+            end: attack.end === 1 ? 1 : 0,
+            reachBonus: typeof attack.reachBonus === 'number' ? attack.reachBonus : 0,
             elapsed: attack.elapsed,
             dirX: attack.dirX,
             dirZ: attack.dirZ,
@@ -118,7 +124,8 @@ export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
           }
         : null;
     fighter.attack = restoredAttack;
-    fighter.dodge = dodge ? { ...dodge } : null;
+    fighter.dodge = dodge ? { ...dodge, speedMul: typeof dodge.speedMul === 'number' ? dodge.speedMul : 1 } : null;
+    fighter.charge = charge ? { ...charge } : null;
     fighter.ropeZone = ropeZone ? { ...ropeZone } : null;
     fighter.bleedStacks = bleedStacks.map((stack) => ({ ...stack }));
   }
@@ -126,7 +133,6 @@ export function applyNetSnapshot(sim: Sim, snapshot: NetSnapshot): void {
   sim.projectiles = snapshot.projectiles.map((projectile) => ({
     ...projectile,
     hitIds: new Set<number>(),
-    shield: projectile.shield ? { ...projectile.shield } : null,
   }));
   sim.pickups = snapshot.pickups.map((pickup) => ({ ...pickup }));
   sim.events = [];

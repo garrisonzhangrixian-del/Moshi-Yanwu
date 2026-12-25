@@ -29,7 +29,7 @@ import {
 } from './types';
 import type { Sim } from './sim';
 
-interface AIParams {
+export interface AIParams {
   thinkInterval: number;
   aimError: number;
   dodgeChance: number;
@@ -38,9 +38,24 @@ interface AIParams {
   lead: number;
   prepMin: number;
   prepMax: number;
+  /** 看到威胁之后多久才开始反应（秒）。 */
+  reaction: number;
+  /** 瞄准 / 面向的最大转速（弧度/秒）：低 = 容易被绕后、被骗。 */
+  turnRate: number;
+  /** 自己出手结束后，后撤休整的概率与时长（给玩家反击空间）。 */
+  retreatChance: number;
+  retreatTime: number;
+  /** 满足进攻条件时，实际出手的意愿。 */
+  willing: number;
+  /** 能否用任意武器格挡。 */
+  guardAny: boolean;
+  /** 抓玩家空窗（收招、硬直）发起压制的概率。 */
+  exploit: number;
+  /** 各姿态权重：逼近 / 绕圈 / 诱敌 / 游走。 */
+  stanceWeights: [number, number, number, number];
 }
 
-const PARAMS: Record<Difficulty, AIParams> = {
+export const AI_PARAMS: Record<Difficulty, AIParams> = {
   easy: {
     thinkInterval: 0.28,
     aimError: 0.46,
@@ -50,6 +65,14 @@ const PARAMS: Record<Difficulty, AIParams> = {
     lead: 0.04,
     prepMin: 0.2,
     prepMax: 0.38,
+    reaction: 0.34,
+    turnRate: 2.1,
+    retreatChance: 0.8,
+    retreatTime: 0.95,
+    willing: 0.45,
+    guardAny: false,
+    exploit: 0.08,
+    stanceWeights: [2.4, 1.6, 0.8, 1.6],
   },
   normal: {
     thinkInterval: 0.16,
@@ -60,6 +83,14 @@ const PARAMS: Record<Difficulty, AIParams> = {
     lead: 0.15,
     prepMin: 0.14,
     prepMax: 0.28,
+    reaction: 0.18,
+    turnRate: 4.4,
+    retreatChance: 0.55,
+    retreatTime: 0.55,
+    willing: 0.72,
+    guardAny: true,
+    exploit: 0.35,
+    stanceWeights: [3, 2, 1.6, 0.6],
   },
   hard: {
     thinkInterval: 0.09,
@@ -70,6 +101,14 @@ const PARAMS: Record<Difficulty, AIParams> = {
     lead: 0.24,
     prepMin: 0.1,
     prepMax: 0.2,
+    reaction: 0.07,
+    turnRate: 9,
+    retreatChance: 0.3,
+    retreatTime: 0.3,
+    willing: 0.94,
+    guardAny: true,
+    exploit: 0.75,
+    stanceWeights: [3.2, 2.2, 2.2, 0.15],
   },
 };
 
@@ -82,8 +121,20 @@ interface ThreatInfo {
   dirZ: number;
 }
 
+type Stance = 'approach' | 'pressure' | 'circle' | 'bait' | 'retreat' | 'wander';
+
 export class AIController {
-  private params: AIParams = PARAMS.normal;
+  private stance: Stance = 'approach';
+  private stanceT = 0.8;
+  private wasBusy = false;
+  private aimAngle = 0;
+  private aimInit = false;
+  private attackOk = true;
+  private threatSince = -1;
+  private strafeDir = 1;
+  private wanderDir = 0;
+  private baitGuardUntil = 0;
+  private params: AIParams = AI_PARAMS.normal;
   private difficulty: Difficulty = 'normal';
   private thinkTimer = 0;
   private aimErrX = 0;
@@ -102,7 +153,7 @@ export class AIController {
 
   reset(difficulty: Difficulty): void {
     this.difficulty = difficulty;
-    this.params = PARAMS[difficulty];
+    this.params = AI_PARAMS[difficulty];
     this.thinkTimer = 0;
     this.aimErrX = 0;
     this.aimErrZ = 0;
@@ -117,6 +168,14 @@ export class AIController {
     this.threatDodge = false;
     this.threatGuard = false;
     this.threatDodged = false;
+    this.stance = 'approach';
+    this.stanceT = 0.6 + Math.random() * 0.8;
+    this.wasBusy = false;
+    this.aimInit = false;
+    this.attackOk = true;
+    this.threatSince = -1;
+    this.strafeDir = Math.random() < 0.5 ? 1 : -1;
+    this.baitGuardUntil = 0;
   }
 
   update(dt: number, sim: Sim): FighterControl {
@@ -148,26 +207,44 @@ export class AIController {
       return ctrl;
     }
 
+    const dist = distance(own.x, own.z, enemy.x, enemy.z);
+    this.updateStance(dt, own, enemy, dist, freshThink);
+
     const aimX = enemy.x + enemy.velocityX * this.params.lead + this.aimErrX;
     const aimZ = enemy.z + enemy.velocityZ * this.params.lead + this.aimErrZ;
-    ctrl.aimX = aimX;
-    ctrl.aimZ = aimZ;
+    this.setAim(ctrl, own, aimX, aimZ, dt);
 
-    const dist = distance(own.x, own.z, enemy.x, enemy.z);
+    // 盾撞：冲刺期间一直按住攻击键，朝向对手（转向由规则限制得很慢）。
+    if (own.charge) {
+      ctrl.attackHeld = true;
+      return ctrl;
+    }
+
     const threat = this.analyzeThreat(sim, own, enemy, dist);
     this.updateThreatLatch(threat, own);
+    if (threat.active && this.threatSince < 0) this.threatSince = this.time;
+    if (!threat.active) this.threatSince = -1;
+    const noticed = threat.active && this.time - this.threatSince >= this.params.reaction;
 
+    const baitGuard =
+      this.params.guardAny &&
+      this.stance === 'bait' &&
+      own.stamina > 40 &&
+      this.time < this.baitGuardUntil &&
+      dist < 3.6 &&
+      own.weapon !== 'knives';
     const guardNow =
-      threat.active &&
-      threat.guardable &&
-      this.threatGuard &&
-      own.weapon === 'shield';
+      (noticed &&
+        threat.guardable &&
+        this.threatGuard &&
+        (own.weapon === 'shield' || this.params.guardAny)) ||
+      baitGuard;
 
     let dodgeStarted = false;
 
-    if (!guardNow && threat.active && this.threatDodge && !this.threatDodged) {
+    if (!guardNow && noticed && this.threatDodge && !this.threatDodged) {
       const canDodge =
-        own.stamina >= DODGE_COST &&
+        own.stamina > 1 &&
         !own.attack &&
         !own.dodge &&
         own.pullElapsed === null &&
@@ -217,8 +294,6 @@ export class AIController {
         this.throwWeapon = null;
       } else {
         ctrl.throwHeld = true;
-        ctrl.aimX = aimX;
-        ctrl.aimZ = aimZ;
         this.throwPrep -= dt;
         if (this.throwPrep <= 0) {
           ctrl.throwHeld = false;
@@ -303,6 +378,7 @@ export class AIController {
       !pickup &&
       meleeDef &&
       clearSwing &&
+      this.attackOk &&
       dist <= meleeDef.reach + 0.2 &&
       dist > 0.2
     ) {
@@ -340,18 +416,13 @@ export class AIController {
       if (!p.alive || p.ownerIndex === own.index) continue;
       let vx = 0;
       let vz = 0;
-      if (p.phase === 'outbound') {
+      if (p.mode === 'shield') {
+        vx = p.dirX * p.speed;
+        vz = p.dirZ * p.speed;
+      } else {
         const speed = p.v0h * (p.tau / (p.age + p.tau));
         vx = p.dirX * speed;
         vz = p.dirZ * speed;
-      } else if (p.phase === 'bounce') {
-        const speed = (p.shield?.returnSpeed ?? 10) * 0.82;
-        vx = p.dirX * speed;
-        vz = p.dirZ * speed;
-      } else {
-        const speed = p.shield?.returnSpeed ?? 10;
-        vx = p.returnDirX * speed;
-        vz = p.returnDirZ * speed;
       }
       const vlen2 = vx * vx + vz * vz;
       if (vlen2 < 0.01) continue;
@@ -377,13 +448,84 @@ export class AIController {
     return info;
   }
 
+  /** 平滑转向的瞄准：AI 不会瞬间转到玩家身上；后撤 / 游走时可以不看玩家。 */
+  private setAim(ctrl: FighterControl, own: Fighter, tx: number, tz: number, dt: number): void {
+    let want = Math.atan2(tz - own.z, tx - own.x);
+    if (this.stance === 'wander' || (this.stance === 'retreat' && this.difficulty !== 'hard')) {
+      want = this.wanderDir;
+    }
+    if (!this.aimInit) {
+      this.aimAngle = want;
+      this.aimInit = true;
+    }
+    let diff = want - this.aimAngle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const maxTurn = this.params.turnRate * dt;
+    this.aimAngle += clamp(diff, -maxTurn, maxTurn);
+    ctrl.aimX = own.x + Math.cos(this.aimAngle) * 6;
+    ctrl.aimZ = own.z + Math.sin(this.aimAngle) * 6;
+  }
+
+  private setStance(next: Stance, duration: number): void {
+    this.stance = next;
+    this.stanceT = duration;
+    if (next === 'circle') this.strafeDir = Math.random() < 0.5 ? 1 : -1;
+    if (next === 'bait') this.baitGuardUntil = this.time + duration * (0.5 + Math.random() * 0.4);
+  }
+
+  /** 博弈节奏：试探、绕圈、诱敌、后撤、游走，而不是一直贴着玩家。 */
+  private updateStance(dt: number, own: Fighter, enemy: Fighter, dist: number, freshThink: boolean): void {
+    const P = this.params;
+    this.stanceT -= dt;
+    const busy = !!own.attack || own.throwRecover > 0 || !!own.charge;
+    if (this.wasBusy && !busy && own.stunTimer <= 0 && Math.random() < P.retreatChance) {
+      this.setStance('retreat', P.retreatTime * (0.7 + Math.random() * 0.6));
+    }
+    this.wasBusy = busy;
+
+    const enemyOpen =
+      enemy.stunTimer > 0.05 ||
+      (!!enemy.attack && attackPhase(enemy.attack.def, enemy.attack.elapsed) === 'recovery') ||
+      enemy.throwRecover > 0.05;
+    if (freshThink && enemyOpen && dist < 3.6 && this.stance !== 'pressure' && Math.random() < P.exploit) {
+      this.setStance('pressure', 0.9 + Math.random() * 0.5);
+    }
+
+    if (this.stanceT <= 0) {
+      const w = P.stanceWeights;
+      const total = w[0] + w[1] + w[2] + w[3];
+      let r = Math.random() * total;
+      const picks: Stance[] = ['approach', 'circle', 'bait', 'wander'];
+      let chosen: Stance = 'approach';
+      for (let i = 0; i < 4; i++) {
+        r -= w[i];
+        if (r <= 0) {
+          chosen = picks[i];
+          break;
+        }
+      }
+      const dur = chosen === 'wander' ? 0.7 + Math.random() * 0.9 : 0.9 + Math.random() * 1.6;
+      this.setStance(chosen, dur);
+      if (chosen === 'wander') this.wanderDir = Math.random() * Math.PI * 2;
+    }
+
+    if (freshThink) {
+      const w = P.willing;
+      if (this.stance === 'approach' || this.stance === 'pressure') this.attackOk = Math.random() < w;
+      else if (this.stance === 'circle') this.attackOk = Math.random() < w * 0.3;
+      else if (this.stance === 'bait') this.attackOk = enemyOpen ? Math.random() < w : Math.random() < w * 0.08;
+      else this.attackOk = false;
+    }
+  }
+
   private updateThreatLatch(threat: ThreatInfo, own: Fighter): void {
     if (threat.active) {
       if (!this.lastThreat) {
         this.threatDodge = false;
         this.threatGuard = false;
         this.threatDodged = false;
-        const canGuard = own.weapon === 'shield' && threat.guardable;
+        const canGuard = (own.weapon === 'shield' || this.params.guardAny) && threat.guardable;
         if (canGuard && Math.random() < this.params.guardChance) {
           this.threatGuard = true;
         } else if (Math.random() < this.params.dodgeChance) {
@@ -597,13 +739,28 @@ export class AIController {
       );
       if (shieldInFlightNow) ideal = 3.0;
 
+      if (this.stance === 'circle') ideal += 1.0;
+      else if (this.stance === 'bait') ideal += 1.7;
+      else if (this.stance === 'retreat') ideal += 3.2;
+
       let radial = 0;
       if (dist > ideal + 0.32) radial = clamp((dist - ideal) / 1.55, 0.25, 1);
       else if (dist < ideal - 0.32) radial = -clamp((ideal - dist) / 1.25, 0.25, 1);
+      if (this.stance === 'retreat') radial = -1;
 
-      const strafe = Math.sin(this.time * 1.05 + this.strafeSeed) * 0.42;
-      dx = ux * radial - uz * strafe;
-      dz = uz * radial + ux * strafe;
+      let strafe = Math.sin(this.time * 1.05 + this.strafeSeed) * 0.42;
+      if (this.stance === 'circle') strafe = this.strafeDir * 0.95;
+      else if (this.stance === 'bait') strafe *= 0.25;
+      if (this.stance === 'wander') {
+        radial = 0;
+        strafe = 0;
+        dx = Math.cos(this.wanderDir) * 0.8;
+        dz = Math.sin(this.wanderDir) * 0.8;
+      }
+      if (this.stance !== 'wander') {
+        dx = ux * radial - uz * strafe;
+        dz = uz * radial + ux * strafe;
+      }
 
       // If we are not guarding, back away a little from a telegraphed attack.
       if (this.lastThreat && this.threatDodge && own.weapon !== 'shield') {

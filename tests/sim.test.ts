@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Sim } from '../src/game/sim';
+import { shieldFreeLaps, shieldDamageRatio } from '../src/game/shieldFlight';
 import { TUNING } from '../src/game/tuning';
 import {
   DAMAGE_FLOOR,
@@ -197,29 +198,7 @@ describe('throw physics', () => {
 });
 
 describe('shield modes', () => {
-  it('returns automatically in arc mode when nothing blocks the arc', () => {
-    const sim = makeActive('shield', 'dagger');
-    place(sim, 0, 0, -10, 4);
-    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 12, aimZ: 0 });
-    let sawReturn = false;
-    let bounced = false;
-    let caught = false;
-    for (let i = 0; i < 300; i++) {
-      const events = stepSim(sim, { aimX: 12, aimZ: 0 });
-      if (hasType(events, 'shieldReturnStart')) sawReturn = true;
-      if (hasType(events, 'shieldBounce')) bounced = true;
-      if (sim.fighters[0].weapon === 'shield') {
-        caught = true;
-        break;
-      }
-    }
-    expect(sawReturn).toBe(true);
-    expect(bounced).toBe(false);
-    expect(caught).toBe(true);
-    expect(sim.pickups.some((p) => p.weapon === 'shield')).toBe(false);
-  });
-
-  it('stops an arc-mode shield dead at a wall instead of passing through it', () => {
+  it('never passes through a wall: it bounces or drops, and does not fly back to the hand', () => {
     const sim = makeActive('shield', 'dagger');
     place(sim, 11.9, 0, -8, 4);
     stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 30, aimZ: 0 });
@@ -235,44 +214,6 @@ describe('shield modes', () => {
     }
     expect(landed).toBe(true);
     expect(sawReturn).toBe(false);
-    expect(sim.fighters[0].weapon).toBe('none');
-    expect(sim.pickups.some((p) => p.weapon === 'shield')).toBe(true);
-  });
-
-  it('ricochets off walls before returning in the straight mode', () => {
-    const sim = makeActive('shield', 'dagger');
-    place(sim, 11.7, 0, -8, 4);
-    sim.fighters[0].shieldMode = 'ricochet';
-    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 30, aimZ: 0 });
-    let bounces = 0;
-    let caught = false;
-    for (let i = 0; i < 420; i++) {
-      const events = stepSim(sim, { aimX: 30, aimZ: 0 });
-      bounces += events.filter((e) => e.type === 'shieldBounce').length;
-      if (sim.fighters[0].weapon === 'shield') {
-        caught = true;
-        break;
-      }
-    }
-    expect(bounces).toBeGreaterThanOrEqual(1);
-    expect(caught).toBe(true);
-  });
-
-  it('drops out of ricochet mode when nothing is hit before max range', () => {
-    const sim = makeActive('shield', 'dagger');
-    place(sim, 0, 0, -6, 4);
-    sim.fighters[0].shieldMode = 'ricochet';
-    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 12, aimZ: 0 });
-    let bounced = false;
-    let landed = false;
-    for (let i = 0; i < 300; i++) {
-      const events = stepSim(sim, { aimX: 12, aimZ: 0 });
-      if (hasType(events, 'shieldBounce')) bounced = true;
-      if (hasType(events, 'land')) landed = true;
-      if (sim.state.phase !== 'active') break;
-    }
-    expect(bounced).toBe(false);
-    expect(landed).toBe(true);
     expect(sim.fighters[0].weapon).toBe('none');
     expect(sim.pickups.some((p) => p.weapon === 'shield')).toBe(true);
   });
@@ -330,12 +271,13 @@ describe('dodge, stamina and flying knives', () => {
     expect(p.dodge).not.toBeNull();
   });
 
-  it('refuses to dodge without enough stamina and does not charge HP', () => {
+  it('refuses to dodge only at zero stamina and does not charge HP', () => {
     const sim = makeActive('knives', 'dagger');
     place(sim, -4, 0, -6, 4);
     const p = sim.fighters[0];
     p.stuckKnives = 3;
-    p.stamina = 20;
+    p.stamina = 0;
+    p.staminaDelay = 5;
     p.hp = 100;
     const events = stepSim(sim, { dodgePressed: true, moveX: 1, moveZ: 0 });
     expect(hasType(events, 'noStamina')).toBe(true);
@@ -509,25 +451,26 @@ describe('dodge, stamina and flying knives', () => {
 });
 
 describe('melee windows and weapon specials', () => {
-  it('does not allow dodge to cancel an attack recovery window', () => {
+  it('only allows dodge out of a rope lash recall (weakened); other attacks cannot be cancelled', () => {
     const sim = makeActive('rope', 'dagger');
     place(sim, -4, 0, 5, 4);
     const p = sim.fighters[0];
     stepSim(sim, { modePressed: true, attackHeld: true });
     expect(p.attack?.def.id).toBe('rope_lash');
+    runSteps(sim, 8);
+    expect(hasType(stepSim(sim, { dodgePressed: true }), 'dodge')).toBe(false);
     runSteps(sim, 30);
     expect(p.attack).not.toBeNull();
-    expect(p.attack!.def.id).toBe('rope_lash');
-    const before = p.stamina;
-    const events = stepSim(sim, { dodgePressed: true });
-    expect(hasType(events, 'dodge')).toBe(false);
-    expect(p.dodge).toBeNull();
-    expect(p.stamina).toBe(before);
-    runSteps(sim, 70);
+    const events = stepSim(sim, { dodgePressed: true, moveX: -1 });
+    expect(hasType(events, 'dodge')).toBe(true);
+    expect(p.dodge?.speedMul).toBeCloseTo(TUNING.rope.recallDodgeMul, 5);
     expect(p.attack).toBeNull();
-    const afterEvents = stepSim(sim, { dodgePressed: true, moveX: 1 });
-    expect(hasType(afterEvents, 'dodge')).toBe(true);
-    expect(p.dodge).not.toBeNull();
+
+    const katana = makeActive('katana', 'dagger');
+    place(katana, -1, 0, 1, 0);
+    stepSim(katana, { attackHeld: true });
+    runSteps(katana, 12);
+    expect(hasType(stepSim(katana, { dodgePressed: true }), 'dodge')).toBe(false);
   });
 
   it('hits at 4.5m with the rope lash and cannot be matched by other melees', () => {
@@ -538,7 +481,8 @@ describe('melee windows and weapon specials', () => {
     stepSim(lashSim, { modePressed: true, attackHeld: true });
     runSteps(lashSim, 80);
     expect(p2.hp).toBeLessThan(100);
-    expect(p2.hp).toBeCloseTo(100 - WEAPON_DEFS.rope.special!.damage, 0);
+    expect(p2.hp).toBeLessThanOrEqual(100 - WEAPON_DEFS.rope.special!.damage);
+    expect(p2.hp).toBeGreaterThan(100 - WEAPON_DEFS.rope.special!.damage - 4); // 长甩会附带流血
 
     const katanaSim = makeActive('katana', 'dagger');
     place(katanaSim, -2, 0, 2.5, 0);
@@ -812,5 +756,147 @@ describe('stamina, guard and exhaustion rules', () => {
     expect(sim.fighters[0].attackModeIndex).toBe(1);
     stepSim(sim, { selectAttackMode: 0 });
     expect(sim.fighters[0].attackModeIndex).toBe(0);
+  });
+});
+
+
+describe('shield rework, rope rework, bleed and low-stamina actions', () => {
+  it('arc shield: free flight turns more than one lap and less than one and a half', () => {
+    expect(shieldFreeLaps(1.08)).toBeGreaterThan(1);
+    expect(shieldFreeLaps(1.08)).toBeLessThan(1.5);
+    expect(shieldFreeLaps(0.6)).toBeLessThan(shieldFreeLaps(1.08)); // 高度决定圈数
+    const sim = makeActive('shield', 'dagger');
+    place(sim, 0, 0, -9, 6);
+    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 12, aimZ: 0 });
+    let last = 0;
+    let turned = 0;
+    let first = true;
+    for (let i = 0; i < 400 && sim.projectiles.length > 0; i++) {
+      const pr = sim.projectiles[0];
+      const ang = Math.atan2(pr.dirZ, pr.dirX);
+      if (!first) {
+        let d = ang - last;
+        while (d > Math.PI) d -= Math.PI * 2;
+        while (d < -Math.PI) d += Math.PI * 2;
+        turned += d;
+      }
+      first = false;
+      last = ang;
+      sim.fighters[0].x = -9; // 主人跑开：盾牌不会追着他
+      sim.fighters[0].z = 6;
+      stepSim(sim, {});
+    }
+    const laps = Math.abs(turned) / (Math.PI * 2);
+    expect(laps).toBeGreaterThan(0.85);
+    expect(laps).toBeLessThan(1.5);
+    expect(sim.fighters[0].weapon).toBe('none');
+    expect(sim.pickups.some((x) => x.weapon === 'shield')).toBe(true);
+  });
+
+  it('ricochet is faster, bounces more, and slower shields hit softer', () => {
+    expect(TUNING.shield.ricochet.speed).toBeGreaterThan(TUNING.shield.arc.speed);
+    expect(TUNING.shield.ricochet.bounce.max).toBeGreaterThan(TUNING.shield.arc.bounce.max);
+    expect(shieldDamageRatio(5)).toBeLessThan(shieldDamageRatio(12));
+    const sim = makeActive('shield', 'dagger');
+    place(sim, 11.2, 0, -8, 5);
+    sim.fighters[0].shieldMode = 'ricochet';
+    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 30, aimZ: 0 });
+    let bounces = 0;
+    for (let i = 0; i < 200; i++) {
+      sim.fighters[0].x = 11.2;
+      sim.fighters[0].z = 0;
+      bounces += stepSim(sim, {}).filter((e) => e.type === 'shieldBounce').length;
+    }
+    expect(bounces).toBeGreaterThanOrEqual(1);
+  });
+
+  it('a slow flying shield can be knocked down by a guard', () => {
+    const sim = makeActive('shield', 'dagger');
+    place(sim, -8, 0, 2, 0);
+    sim.fighters[0].shieldMode = 'ricochet';
+    stepSim(sim, { throwHeld: true, throwReleased: true, aimX: 30, aimZ: 0 });
+    const pr = sim.projectiles[0];
+    const opp = sim.fighters[1];
+    for (let i = 0; i < 40; i++) stepSim(sim, {}, { guardHeld: true, aimX: -30, aimZ: 0 });
+    expect(opp.guarding).toBe(true);
+    pr.speed = TUNING.shield.flight.knockdownSpeed - 1;
+    pr.x = opp.x - 0.9;
+    pr.z = opp.z;
+    pr.dirX = 1;
+    pr.dirZ = 0;
+    pr.y = 0.9;
+    const events = stepSim(sim, {}, { guardHeld: true, aimX: -30, aimZ: 0 });
+    expect(hasType(events, 'shieldKnockdown')).toBe(true);
+    expect(sim.projectiles.length).toBe(0);
+  });
+
+  it('shield charge: fast stamina drain, slow turning, hits once and ends', () => {
+    const sim = makeActive('shield', 'dagger');
+    place(sim, -3, 0, 2.6, 0);
+    const p1 = sim.fighters[0];
+    const p2 = sim.fighters[1];
+    stepSim(sim, { modePressed: true });
+    expect(p1.attackModeIndex).toBe(1);
+    const s0 = p1.stamina;
+    stepSim(sim, { attackHeld: true, aimX: 5, aimZ: 0 });
+    expect(p1.charge).not.toBeNull();
+    for (let i = 0; i < 6; i++) stepSim(sim, { attackHeld: true, aimX: 5, aimZ: 0 });
+    expect(p1.staminaDelay).toBeGreaterThan(0);
+    expect(s0 - p1.stamina).toBeGreaterThan(TUNING.guard.drainPerSec * 7 * DT * 2);
+    const before = Math.atan2(p1.charge!.dirZ, p1.charge!.dirX);
+    stepSim(sim, { attackHeld: true, aimX: -5, aimZ: 0 });
+    const after = Math.atan2(p1.charge?.dirZ ?? 0, p1.charge?.dirX ?? 1);
+    expect(Math.abs(after - before)).toBeLessThanOrEqual(TUNING.shield.charge.turnRate * DT + 1e-6);
+    for (let i = 0; i < 60; i++) stepSim(sim, { attackHeld: true, aimX: 5, aimZ: 0 });
+    expect(p2.hp).toBeLessThan(100);
+    expect(p1.charge).toBeNull();
+  });
+
+  it('large motions bleed; small ones do not; exhausted swings are too slow to bleed', () => {
+    const katana = makeActive('katana', 'dagger');
+    place(katana, -1, 0, 1, 0);
+    stepSim(katana, { attackHeld: true });
+    runSteps(katana, 30);
+    expect(katana.fighters[1].bleedStacks.length).toBeGreaterThanOrEqual(1);
+
+    const dagger = makeActive('dagger', 'katana');
+    place(dagger, -0.8, 0, 0.4, 0);
+    stepSim(dagger, { attackHeld: true });
+    runSteps(dagger, 20);
+    expect(dagger.fighters[1].hp).toBeLessThan(100);
+    expect(dagger.fighters[1].bleedStacks.length).toBe(0);
+
+    const tired = makeActive('katana', 'dagger');
+    place(tired, -1, 0, 1, 0);
+    tired.fighters[0].stamina = 0;
+    tired.fighters[0].staminaDelay = 9;
+    stepSim(tired, { attackHeld: true });
+    runSteps(tired, 90);
+    expect(tired.fighters[1].hp).toBeLessThan(100);
+    expect(tired.fighters[1].bleedStacks.length).toBe(0);
+  });
+
+  it('rope: both ends alternate, and running backwards stretches the lash', () => {
+    const sim = makeActive('rope', 'dagger');
+    place(sim, -3, 0, 6, 5);
+    const p = sim.fighters[0];
+    const e0 = p.ropeEnd;
+    stepSim(sim, { modePressed: true, attackHeld: true });
+    expect(p.ropeEnd).not.toBe(e0);
+    expect(p.attack?.end).toBe(e0);
+    for (let i = 0; i < 40; i++) stepSim(sim, { moveX: -1, aimX: 20, aimZ: 0 });
+    expect(p.ropeStretch).toBeGreaterThan(0.3);
+    expect(p.ropeStretch).toBeLessThanOrEqual(TUNING.rope.stretch.max + 1e-6);
+  });
+
+  it('allows dodging with leftover stamina and spends all of it', () => {
+    const sim = makeActive('katana', 'dagger');
+    place(sim, -4, 0, 6, 4);
+    const p = sim.fighters[0];
+    p.stamina = 12;
+    p.staminaDelay = 0;
+    const events = stepSim(sim, { dodgePressed: true, moveX: 1 });
+    expect(hasType(events, 'dodge')).toBe(true);
+    expect(p.stamina).toBe(0);
   });
 });

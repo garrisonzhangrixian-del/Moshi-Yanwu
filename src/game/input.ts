@@ -19,7 +19,6 @@ export class InputManager {
   private throwReleased = false;
   private enabled = false;
   private touch: TouchControls | null = null;
-  private autoAim: (() => { x: number; z: number } | null) | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -35,10 +34,9 @@ export class InputManager {
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
   }
 
-  /** 接入触屏层；触屏下瞄准自动朝向对手。 */
-  attachTouch(touch: TouchControls, autoAim: () => { x: number; z: number } | null): void {
+  /** 接入触屏层；触屏下朝向由攻击键拖动方向 / 摇杆方向决定，不锁定对手。 */
+  attachTouch(touch: TouchControls): void {
     this.touch = touch;
-    this.autoAim = autoAim;
   }
 
   setEnabled(enabled: boolean): void {
@@ -150,7 +148,7 @@ export class InputManager {
     );
   }
 
-  getControl(fallbackAimX: number, fallbackAimZ: number): FighterControl {
+  getControl(fallbackAimX: number, fallbackAimZ: number, selfX = 0, selfZ = 0): FighterControl {
     const ctrl = emptyControl();
     const right = this.keys.has('KeyD') ? 1 : 0;
     const left = this.keys.has('KeyA') ? 1 : 0;
@@ -165,7 +163,6 @@ export class InputManager {
     }
 
     let aim = this.hasPointer ? this.resolveAim(this.mouseX, this.mouseY) : null;
-    if (this.touch?.supported && !this.hasPointer) aim = this.autoAim?.() ?? null;
     if (!aim) aim = { x: fallbackAimX, z: fallbackAimZ };
     ctrl.aimX = aim.x;
     ctrl.aimZ = aim.z;
@@ -193,8 +190,18 @@ export class InputManager {
       ctrl.dodgePressed = ctrl.dodgePressed || t.dodgePressed;
       ctrl.pullPressed = ctrl.pullPressed || t.pullPressed;
       ctrl.interactPressed = ctrl.interactPressed || t.interactPressed;
-      ctrl.specialPressed = ctrl.specialPressed || t.specialPressed;
       ctrl.selectAttackMode = t.selectAttackMode;
+      ctrl.selectThrowMode = t.selectThrowMode;
+      // 触屏朝向不锁定对手：攻击键拖动的方向 > 摇杆移动方向 > 保持当前朝向。
+      if (!this.hasPointer) {
+        if (t.aimActive) {
+          ctrl.aimX = selfX + t.aimX * 6;
+          ctrl.aimZ = selfZ + t.aimZ * 6;
+        } else if (t.moveX !== 0 || t.moveZ !== 0) {
+          ctrl.aimX = selfX + t.moveX * 6;
+          ctrl.aimZ = selfZ + t.moveZ * 6;
+        }
+      }
     }
 
     this.modePressed = false;

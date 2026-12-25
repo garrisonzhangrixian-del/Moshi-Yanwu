@@ -14,8 +14,17 @@ import {
   segmentCircleHit,
   TAU,
 } from './math';
-import { attackHitSegments, exhaustedAttackDef } from './combat';
+import { attackHitSegments, attackTipSpeed, effectiveReachDef, exhaustedAttackDef, weaponTipOffset } from './combat';
 import { TUNING, guardTuning, isExhausted } from './tuning';
+import {
+  type ShieldFlight,
+  advanceShield,
+  bounceShieldFlight,
+  canShieldBounce,
+  commitShieldStep,
+  shieldDamageRatio,
+  shieldLaunchSpeed,
+} from './shieldFlight';
 import {
   BASE_MOVE_SPEED,
   DAMAGE_FLOOR,
@@ -71,8 +80,6 @@ const THROW_ORIGIN_Y = 1.08;
 const KNIFE_REGEN_FLOOR = 0.45;
 const AUTO_PICKUP_RADIUS = 0.72;
 const MANUAL_PICKUP_RADIUS = 1.45;
-const SHIELD_MAX_BOUNCES = 3;
-const SHIELD_BOUNCE_WINDOW = 0.85;
 
 export type HitResult = 'hit' | 'blocked' | 'ignored';
 
@@ -177,6 +184,9 @@ export class Sim {
       guardStartDur: 0,
       blockFlash: 0,
       ropeZone: null,
+      ropeEnd: 0,
+      ropeStretch: 0,
+      charge: null,
       ropeRetract: 0,
       ropePendingX: 0,
       ropePendingZ: 0,
@@ -309,6 +319,9 @@ export class Sim {
       f.guardStartDur = 0;
       f.blockFlash = 0;
       f.ropeZone = null;
+      f.ropeEnd = 0;
+      f.ropeStretch = 0;
+      f.charge = null;
       f.ropeRetract = 0;
       f.ropePendingX = 0;
       f.ropePendingZ = 0;
@@ -435,7 +448,8 @@ export class Sim {
       f.dodge === null &&
       f.pullElapsed === null &&
       f.throwRecover <= 0 &&
-      f.guardPhase === 'idle'
+      f.guardPhase === 'idle' &&
+      !f.charge
     );
   }
 
@@ -531,7 +545,7 @@ export class Sim {
     // Dodge movement.
     if (f.dodge) {
       f.dodge.elapsed += dt;
-      const speed = DODGE_DISTANCE / f.dodge.duration;
+      const speed = (DODGE_DISTANCE / f.dodge.duration) * f.dodge.speedMul;
       f.x += f.dodge.dirX * speed * dt;
       f.z += f.dodge.dirZ * speed * dt;
       f.dodgeTrail = 0.18;
@@ -540,6 +554,9 @@ export class Sim {
 
     // Ongoing melee attack.
     if (f.attack) this.updateAttack(f, opp, dt);
+    if (!(f.attack && f.attack.def.kind === 'lash')) {
+      f.ropeStretch = Math.max(0, f.ropeStretch - TUNING.rope.stretch.decayPerSec * dt);
+    }
 
     // Pulling a knife out is a committed action.
     if (f.pullElapsed !== null) {
@@ -565,8 +582,14 @@ export class Sim {
       }
     }
 
+    // 盾撞（持盾冲刺）。
+    if (f.charge) this.updateCharge(f, opp, ctrl, dt);
+
     // Facing. Attacks lock the direction they started with.
-    if (f.attack) {
+    if (f.charge) {
+      f.facingX = f.charge.dirX;
+      f.facingZ = f.charge.dirZ;
+    } else if (f.attack) {
       f.facingX = f.attack.dirX;
       f.facingZ = f.attack.dirZ;
     } else if (!f.dodge && f.stunTimer <= 0) {
@@ -574,8 +597,10 @@ export class Sim {
     }
 
     f.guardHeld = ctrl.guardHeld;
+    if (ctrl.selectThrowMode >= 0) this.selectThrowMode(f, ctrl.selectThrowMode);
     const canGuard =
       !wasStunned &&
+      !f.charge &&
       f.stunTimer <= 0 &&
       !f.attack &&
       !f.dodge &&
@@ -592,6 +617,7 @@ export class Sim {
       f.alive &&
       f.stunTimer <= 0 &&
       !f.attack &&
+      !f.charge &&
       !f.dodge &&
       f.pullElapsed === null;
 
@@ -614,7 +640,7 @@ export class Sim {
     if (f.attack || f.pullElapsed !== null || f.dodge) this.cancelGuard(f);
 
     // Movement.
-    if (!wasStunned && f.stunTimer <= 0 && f.knockTime <= 0 && !f.dodge && f.pullElapsed === null) {
+    if (!wasStunned && f.stunTimer <= 0 && f.knockTime <= 0 && !f.dodge && !f.charge && f.pullElapsed === null) {
       const moveLen = Math.hypot(ctrl.moveX, ctrl.moveZ);
       if (moveLen > 1e-4) {
         let mx = ctrl.moveX;
@@ -743,7 +769,16 @@ export class Sim {
   private updateAttack(f: Fighter, opp: Fighter, dt: number): void {
     const a = f.attack;
     if (!a) return;
-    const def = a.def;
+    if (a.def.kind === 'lash') {
+      // 甩出之后向后跑动，绳子还能继续变长一段。
+      const away = -(f.velocityX * a.dirX + f.velocityZ * a.dirZ);
+      if (away > 0) {
+        const R = TUNING.rope.stretch;
+        f.ropeStretch = Math.min(R.max, f.ropeStretch + away * R.gainPerMeter * dt);
+      }
+      a.reachBonus = Math.max(a.reachBonus, f.ropeStretch);
+    }
+    const def = effectiveReachDef(a.def, a.reachBonus);
     const previousElapsed = a.elapsed;
     a.elapsed += dt;
 
@@ -786,7 +821,7 @@ export class Sim {
 
         a.hitIds.add(opp.id);
         const [inX, inZ] = normalize2(opp.x - f.x, opp.z - f.z, a.dirX, a.dirZ);
-        this.applyHit(opp, def.damage, {
+        const result = this.applyHit(opp, def.damage, {
           incomingX: inX,
           incomingZ: inZ,
           hitStun: def.hitStun,
@@ -800,6 +835,7 @@ export class Sim {
           interrupt: true,
           melee: true,
         });
+        if (result === 'hit') this.applyLargeMotionBleed(opp, a.def);
         break;
       }
     }
@@ -807,6 +843,95 @@ export class Sim {
     if (f.attack && attackPhase(def, f.attack.elapsed) === 'done') {
       f.attack = null;
     }
+  }
+
+  private tryStartCharge(f: Fighter): boolean {
+    if (isExhausted(f.stamina)) {
+      this.events.push({ type: 'noStamina', x: f.x, z: f.z, color: '#ffd58a', sourceId: f.id, targetId: f.id, reason: 'charge' });
+      return false;
+    }
+    const [dirX, dirZ] = this.aimDir(f);
+    f.charge = { elapsed: 0, dirX, dirZ, hit: false };
+    f.facingX = dirX;
+    f.facingZ = dirZ;
+    this.cancelGuard(f);
+    this.events.push({ type: 'chargeStart', x: f.x, z: f.z, color: f.accent, sourceId: f.id, dirX, dirZ });
+    return true;
+  }
+
+  /** 盾撞：持盾向前冲刺；转向很慢，体力消耗很快；撞到对手即结束。 */
+  private updateCharge(f: Fighter, opp: Fighter, ctrl: FighterControl, dt: number): void {
+    const C = TUNING.shield.charge;
+    const ch = f.charge;
+    if (!ch) return;
+    if (f.weapon !== 'shield' || f.stunTimer > 0) {
+      f.charge = null;
+      return;
+    }
+    ch.elapsed += dt;
+
+    // 转向被限制在 turnRate 以内。
+    const [ax, az] = this.aimDir(f);
+    let cur = Math.atan2(ch.dirZ, ch.dirX);
+    let diff = Math.atan2(az, ax) - cur;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    cur += clamp(diff, -C.turnRate * dt, C.turnRate * dt);
+    ch.dirX = Math.cos(cur);
+    ch.dirZ = Math.sin(cur);
+
+    f.x += ch.dirX * C.speed * dt;
+    f.z += ch.dirZ * C.speed * dt;
+    this.spendStamina(f, C.staminaPerSec * dt);
+
+    if (opp.alive && !ch.hit) {
+      const contact = segmentCircleHit(f.x, f.z, f.x + ch.dirX * C.reach, f.z + ch.dirZ * C.reach, opp.x, opp.z, opp.radius + C.hitRadius);
+      if (contact && !segmentAnyHit(f.x, f.z, contact.x, contact.z, 0.04)) {
+        ch.hit = true;
+        const [inX, inZ] = normalize2(opp.x - f.x, opp.z - f.z, ch.dirX, ch.dirZ);
+        this.applyHit(opp, C.damage, {
+          incomingX: inX,
+          incomingZ: inZ,
+          hitStun: C.hitStun,
+          hitstop: 0.07,
+          knockback: true,
+          knockSpeed: C.knockSpeed,
+          knockTime: C.knockTime,
+          sourceId: f.id,
+          weapon: 'shield',
+          kind: 'shield_charge',
+          interrupt: true,
+          melee: true,
+        });
+      }
+    }
+
+    if (ch.hit || (!ctrl.attackHeld && ch.elapsed > 0.2) || isExhausted(f.stamina) || ch.elapsed >= C.maxTime) {
+      f.charge = null;
+      f.throwRecover = Math.max(f.throwRecover, C.recover);
+      this.events.push({ type: 'chargeEnd', x: f.x, z: f.z, color: f.accent, sourceId: f.id, hit: ch.hit });
+    }
+  }
+
+  private selectThrowMode(f: Fighter, index: number): void {
+    if (f.weapon !== 'shield') return;
+    const next = index === 1 ? 'ricochet' : 'arc';
+    if (next === f.shieldMode) return;
+    f.shieldMode = next;
+    this.events.push({ type: 'shieldMode', x: f.x, z: f.z, y: 1.7, color: f.accent, sourceId: f.id, mode: next, text: next === 'arc' ? '弧返' : '弹射' });
+  }
+
+  /** 大幅度动作（摆幅大、末端快的挥动，或长甩）命中后叠加流血。 */
+  private applyLargeMotionBleed(target: Fighter, def: AttackDef): void {
+    const cfg = TUNING.bleed.largeMotion;
+    if (!cfg.enabled || !target.alive) return;
+    const large =
+      cfg.alsoKinds.includes(def.kind) || (def.arcDeg >= cfg.minArcDeg && attackTipSpeed(def) >= cfg.minTipSpeed);
+    if (!large) return;
+    for (let i = 0; i < cfg.stacks && target.bleedStacks.length < cfg.maxStacks; i++) {
+      target.bleedStacks.push({ time: BLEED_TIME });
+    }
+    this.events.push({ type: 'bleedStart', x: target.x, z: target.z, y: 1.1, color: '#b3261e', targetId: target.id, stacks: target.bleedStacks.length });
   }
 
   private cycleAttackMode(f: Fighter): void {
@@ -875,6 +1000,7 @@ export class Sim {
     if (opts.interrupt !== false) {
       target.attack = null;
       target.dodge = null;
+      target.charge = null;
       target.pullElapsed = null;
       this.cancelGuard(target);
     }
@@ -1022,9 +1148,18 @@ export class Sim {
   // ---------------------------------------------------------------------------
 
   private tryDodge(f: Fighter, ctrl: FighterControl): boolean {
-    if (!f.alive || f.attack || f.dodge || f.pullElapsed !== null) return false;
+    if (!f.alive || f.dodge || f.pullElapsed !== null) return false;
     if (f.stunTimer > 0) return false;
-    if (f.stamina < DODGE_COST) {
+    let speedMul = 1;
+    if (f.attack) {
+      // 绳刃收绳（长甩的收招）期间仍可闪避，但闪避被削弱。
+      const phase = attackPhase(f.attack.def, f.attack.elapsed);
+      if (!(f.attack.def.kind === 'lash' && phase === 'recovery')) return false;
+      speedMul = TUNING.rope.recallDodgeMul;
+    }
+    if (f.charge) return false;
+    // 体力 > 0 就可以闪避：不够 35 时把剩下的全部花掉。
+    if (isExhausted(f.stamina)) {
       this.events.push({
         type: 'noStamina',
         x: f.x,
@@ -1046,6 +1181,7 @@ export class Sim {
       dirZ = -f.facingZ;
     }
 
+    f.attack = null;
     this.spendStamina(f, DODGE_COST);
     this.cancelGuard(f);
 
@@ -1058,6 +1194,7 @@ export class Sim {
     }
 
     f.dodge = {
+      speedMul,
       elapsed: 0,
       dirX,
       dirZ,
@@ -1087,6 +1224,7 @@ export class Sim {
     const count = unarmed ? 1 : attackModeCount(wdef);
     const modeIndex = unarmed ? 0 : clamp(Math.round(f.attackModeIndex), 0, count - 1);
     const baseDef = unarmed ? WEAPON_DEFS.none.melee : attackModeDef(wdef, modeIndex);
+    if (f.weapon === 'shield' && modeIndex === 1) return this.tryStartCharge(f);
     const exhausted = isExhausted(f.stamina);
     const def = exhausted ? exhaustedAttackDef(baseDef) : baseDef;
     if (TUNING.stamina.meleeCost > 0) this.spendStamina(f, TUNING.stamina.meleeCost);
@@ -1095,6 +1233,8 @@ export class Sim {
     const state: AttackState = {
       def,
       exhausted,
+      end: def.kind === 'lash' ? f.ropeEnd : 0,
+      reachBonus: def.kind === 'lash' ? f.ropeStretch : 0,
       elapsed: 0,
       dirX,
       dirZ,
@@ -1102,6 +1242,7 @@ export class Sim {
       swingEmitted: false,
       isSpecial: modeIndex === 1,
     };
+    if (def.kind === 'lash') f.ropeEnd = f.ropeEnd === 0 ? 1 : 0;
     f.attack = state;
     f.facingX = dirX;
     f.facingZ = dirZ;
@@ -1184,7 +1325,6 @@ export class Sim {
   }
 
   private spawnThrow(f: Fighter, td: ThrowDef): void {
-    const wdef = WEAPON_DEFS[f.weapon];
     const [dirX, dirZ] = this.aimDir(f);
     const [sx, sz] = this.throwOrigin(f, dirX, dirZ);
     const angle = (td.angleDeg * Math.PI) / 180;
@@ -1225,25 +1365,9 @@ export class Sim {
       spinAngle: Math.random() * TAU,
       hitIds: new Set<number>(),
       alive: true,
-      shield:
-        isShield && wdef.shieldReturn && td.mode === 'shield'
-          ? {
-              returnSpeed: wdef.shieldReturn.returnSpeed,
-              arcTurnRate: wdef.shieldReturn.arcTurnRate,
-              ricochetTurnRate: wdef.shieldReturn.ricochetTurnRate,
-              bounceDelay: wdef.shieldReturn.bounceDelay,
-              returnDamage: wdef.shieldReturn.returnDamage,
-              returnKnockback: wdef.shieldReturn.returnKnockback,
-              catchRadius: wdef.shieldReturn.catchRadius,
-              bounceWindow: wdef.shieldReturn.bounceWindow ?? SHIELD_BOUNCE_WINDOW,
-              maxBounces: wdef.shieldReturn.maxBounces ?? SHIELD_MAX_BOUNCES,
-            }
-          : null,
-      returnDirX: dirX,
-      returnDirZ: dirZ,
-      bounceTime: 0,
+      speed: isShield ? shieldLaunchSpeed(f.shieldMode) : v0h,
+      turnSide: TUNING.shield.arc.turnSide,
       bounceCount: 0,
-      returnAge: 0,
       color: f.accent,
     };
     this.projectiles.push(p);
@@ -1333,9 +1457,8 @@ export class Sim {
   private updateProjectiles(dt: number): void {
     for (const p of this.projectiles) {
       if (!p.alive) continue;
-      if (p.phase === 'outbound') this.stepOutbound(p, dt);
-      else if (p.phase === 'bounce') this.stepBounce(p, dt);
-      else if (p.phase === 'returning') this.stepReturning(p, dt);
+      if (p.mode === 'shield') this.stepShield(p, dt);
+      else this.stepOutbound(p, dt);
     }
     this.projectiles = this.projectiles.filter((p) => p.alive);
   }
@@ -1374,30 +1497,14 @@ export class Sim {
       if (hit && hit.t <= limitT) targetHit = { target: opp, t: hit.t };
     }
 
-    const isShield = p.mode === 'shield';
     if (targetHit) {
       const tHit = targetHit.t;
       const ratio = p.tau / (oldAge + dt * tHit + p.tau);
       const hx = px + (nx - px) * tHit;
       const hz = pz + (nz - pz) * tHit;
       const result = this.projectileHitTarget(p, targetHit.target, ratio, hx, hz);
-      if (isShield) {
-        if (p.alive && wall && wallT <= endT) {
-          this.handleWallHit(p, px + (nx - px) * wallT, py + (ny - py) * wallT, pz + (nz - pz) * wallT, wall);
-          return;
-        }
-        if (p.alive && end) {
-          this.handleEndHit(p, px + (nx - px) * end.t, py + (ny - py) * end.t, pz + (nz - pz) * end.t);
-          return;
-        }
-        if (!p.alive) return;
-        // A shield that hit something keeps flying; fall through to advance it.
-        if (result === 'hit' || result === 'blocked') {
-          // If it has not reached a wall/end in this tick, let it continue at its normal position.
-        }
-      } else {
-        return;
-      }
+      void result;
+      return;
     }
 
     if (wall && wallT <= endT) {
@@ -1426,28 +1533,14 @@ export class Sim {
     z: number,
     hit: { nx: number; nz: number },
   ): void {
-    if (p.mode === 'shield') {
-      if (p.shieldMode === 'ricochet') {
-        this.bounceShield(p, x, y, z, hit.nx, hit.nz);
-      } else {
-        // Arc mode: a solid obstacle stops the shield where it is; no bouncing.
-        this.dropProjectile(p, x, z, 'wall');
-      }
-    } else {
-      this.dropProjectile(p, x, z, 'wall');
-    }
+    void y;
+    void hit;
+    this.dropProjectile(p, x, z, 'wall');
   }
 
   private handleEndHit(p: Projectile, x: number, y: number, z: number): void {
-    if (p.mode === 'shield') {
-      if (p.shieldMode === 'arc') {
-        this.returnShield(p, x, y, z);
-      } else {
-        this.dropProjectile(p, x, z, 'ground');
-      }
-    } else {
-      this.dropProjectile(p, x, z, 'ground');
-    }
+    void y;
+    this.dropProjectile(p, x, z, 'ground');
   }
 
   private projectileHitTarget(
@@ -1509,7 +1602,7 @@ export class Sim {
       return result;
     }
 
-    const shieldKnockback = isShield ? p.shield?.returnKnockback ?? 3.5 : 4.2;
+    const shieldKnockback = isShield ? 4.4 : 4.2;
     const result = this.applyHit(target, p.damage * Math.max(DAMAGE_FLOOR, ratio), {
       incomingX: p.dirX,
       incomingZ: p.dirZ,
@@ -1570,231 +1663,140 @@ export class Sim {
     });
   }
 
-  private bounceShield(p: Projectile, x: number, y: number, z: number, nx: number, nz: number): void {
-    const [rx, rz] = reflect2(p.dirX, p.dirZ, nx, nz);
-    p.dirX = rx;
-    p.dirZ = rz;
-    p.returnDirX = rx;
-    p.returnDirZ = rz;
-    p.phase = 'bounce';
-    p.bounceTime = 0;
-    p.bounceCount += 1;
-    p.x = x + nx * 0.1;
-    p.y = y;
-    p.z = z + nz * 0.1;
+  /** 掷盾飞行：弧返（外摆弧线 → 正圆）或弹射（直线反射）。不追踪玩家。 */
+  private stepShield(p: Projectile, dt: number): void {
+    const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
+    const h = dt / steps;
+    for (let i = 0; i < steps && p.alive; i++) this.stepShieldOnce(p, h);
+    p.spinAngle += dt * 13;
+  }
+
+  private stepShieldOnce(p: Projectile, h: number): void {
+    const F = TUNING.shield.flight;
+    const mode = p.shieldMode ?? 'arc';
+    p.age += h;
     p.prevX = p.x;
     p.prevY = p.y;
     p.prevZ = p.z;
-    p.hitIds.clear();
-    this.events.push({
-      type: 'shieldBounce',
-      x: p.x,
-      z: p.z,
-      y: p.y,
-      color: p.color,
-      sourceId: p.ownerId,
-      mode: p.shieldMode,
-      bounces: p.bounceCount,
-    });
-  }
 
-  private returnShield(p: Projectile, x: number, y: number, z: number): void {
-    p.phase = 'returning';
-    p.x = x;
-    p.y = y;
-    p.z = z;
-    p.prevX = x;
-    p.prevY = y;
-    p.prevZ = z;
-    p.returnDirX = p.dirX;
-    p.returnDirZ = p.dirZ;
-    p.hitIds.clear();
-    p.returnAge = 0;
-    this.events.push({
-      type: 'shieldReturnStart',
-      x,
-      z,
-      y,
-      color: p.color,
-      sourceId: p.ownerId,
-      mode: p.shieldMode,
-    });
-  }
+    const step = advanceShield(p, mode, h);
+    const owner = this.fighters[p.ownerIndex];
 
-  private stepBounce(p: Projectile, dt: number): void {
-    const shield = p.shield;
-    if (!shield) return;
-    const maxBounces = shield.maxBounces ?? SHIELD_MAX_BOUNCES;
-    const bounceWindow = shield.bounceWindow ?? SHIELD_BOUNCE_WINDOW;
-    if (p.bounceCount >= maxBounces || p.bounceTime >= bounceWindow) {
-      p.phase = 'returning';
-      p.returnDirX = p.dirX;
-      p.returnDirZ = p.dirZ;
-      p.returnAge = 0;
-      p.hitIds.clear();
+    // 落地：高度耗尽。
+    if (step.ny <= F.groundHeight || p.speed < F.minSpeed) {
+      this.dropProjectile(p, p.x, p.z, step.ny <= F.groundHeight ? 'ground' : 'slow');
       return;
     }
 
-    const prevX = p.x;
-    const prevZ = p.z;
-    const speed = shield.returnSpeed * 0.82;
-    const nx = p.x + p.dirX * speed * dt;
-    const nz = p.z + p.dirZ * speed * dt;
-    const ny = lerp(p.y, 1.05, Math.min(1, dt * 7));
+    // 最先碰到的东西：墙 / 石柱，或对手。
+    const wall = segmentAnyHit(p.x, p.z, step.nx, step.nz, 0.05);
+    const wallT = wall ? wall.t : Infinity;
+    let hitFighter: { f: Fighter; t: number } | null = null;
+    for (const target of this.fighters) {
+      if (!target.alive || target.id === p.ownerId && p.age < 0.25) continue;
+      if (p.hitIds.has(target.id)) continue;
+      const c = segmentCircleHit(p.x, p.z, step.nx, step.nz, target.x, target.z, p.hitRadius * 0.8 + target.radius);
+      if (c && c.t <= wallT && (!hitFighter || c.t < hitFighter.t)) hitFighter = { f: target, t: c.t };
+    }
 
-    const wall = segmentAnyHit(prevX, prevZ, nx, nz, 0.05);
-    const limitT = wall ? wall.t : 1;
-    const opp = this.fighters[1 - p.ownerIndex];
-    if (opp.alive && !p.hitIds.has(opp.id)) {
-      const hit = segmentCircleHit(prevX, prevZ, nx, nz, opp.x, opp.z, p.hitRadius + opp.radius);
-      if (hit && hit.t <= limitT) {
-        const [sx, sz] = normalize2(hit.x - prevX, hit.z - prevZ, p.dirX, p.dirZ);
-        this.shieldReturnHit(p, opp, sx, sz, hit.x, hit.z);
+    if (hitFighter) {
+      const t = hitFighter.t;
+      const hx = p.x + (step.nx - p.x) * t;
+      const hz = p.z + (step.nz - p.z) * t;
+      const target = hitFighter.f;
+      if (target.id === p.ownerId) {
+        // 自己的盾飞回来：由下面的接盾逻辑处理，不伤害自己。
+        p.hitIds.add(target.id);
+      } else {
+        const result = this.projectileHitTarget(p, target, shieldDamageRatio(p.speed), hx, hz);
+        if (result !== 'ignored' && p.alive) {
+          const nxn = hx - target.x;
+          const nzn = hz - target.z;
+          if (canShieldBounce(p, mode)) {
+            p.x = hx;
+            p.z = hz;
+            bounceShieldFlight(p, mode, nxn, nzn);
+            this.events.push({ type: 'shieldBounce', x: hx, z: hz, y: p.y, color: p.color, sourceId: p.ownerId, mode, speed: p.speed, on: 'fighter' });
+          } else {
+            this.dropProjectile(p, hx, hz, 'hit');
+          }
+          return;
+        }
       }
     }
 
-    if (wall) {
-      const wx = prevX + (nx - prevX) * wall.t;
-      const wz = prevZ + (nz - prevZ) * wall.t;
-      this.bounceShield(p, wx, ny, wz, wall.nx, wall.nz);
-      p.bounceTime = dt;
+    if (wall && wall.t <= 1) {
+      const hx = p.x + (step.nx - p.x) * wall.t;
+      const hz = p.z + (step.nz - p.z) * wall.t;
+      if (canShieldBounce(p, mode)) {
+        p.x = hx;
+        p.z = hz;
+        p.travel += Math.hypot(hx - p.prevX, hz - p.prevZ);
+        p.dirX = step.ndx;
+        p.dirZ = step.ndz;
+        bounceShieldFlight(p, mode, wall.nx, wall.nz);
+        p.hitIds.clear();
+        this.events.push({ type: 'shieldBounce', x: hx, z: hz, y: p.y, color: p.color, sourceId: p.ownerId, mode, speed: p.speed, on: wall.kind });
+      } else {
+        this.dropProjectile(p, hx, hz, 'wall');
+      }
       return;
     }
 
-    p.x = nx;
-    p.z = nz;
-    p.y = ny;
-    p.bounceTime += dt;
-    p.prevX = nx;
-    p.prevZ = nz;
-    p.prevY = ny;
-  }
+    commitShieldStep(p, step, h);
 
-  private stepReturning(p: Projectile, dt: number): void {
-    const shield = p.shield;
-    const owner = this.fighters[p.ownerIndex];
-    if (!shield) {
-      this.dropProjectile(p, p.x, p.z, 'lost');
-      return;
-    }
-
-    if (!owner.alive) {
-      this.dropProjectile(p, p.x, p.z, 'owner_dead');
-      return;
-    }
-
-    p.returnAge += dt;
-    const dx = owner.x - p.x;
-    const dz = owner.z - p.z;
-    const dist = Math.hypot(dx, dz);
-    const [toX, toZ] = normalize2(dx, dz, -p.returnDirX, -p.returnDirZ);
-    let turnRate = shield.arcTurnRate;
-    if (p.returnAge > p.shield?.bounceDelay! && p.shieldMode === 'ricochet') {
-      turnRate = shield.ricochetTurnRate;
-    }
-    if (dist < 3) turnRate *= 1 + (3 - dist) * 2.8;
-    const [nx, nz] = rotateTowards(p.returnDirX, p.returnDirZ, toX, toZ, turnRate * dt);
-    p.returnDirX = nx;
-    p.returnDirZ = nz;
-    p.dirX = nx;
-    p.dirZ = nz;
-
-    const prevX = p.x;
-    const prevZ = p.z;
-    const step = Math.min(shield.returnSpeed * dt, dist);
-    p.x += nx * step;
-    p.z += nz * step;
-    p.y = lerp(p.y, 1.08, Math.min(1, dt * 8));
-
-    const opp = this.fighters[1 - p.ownerIndex];
-    if (opp.alive && !p.hitIds.has(opp.id)) {
-      const hit = segmentCircleHit(prevX, prevZ, p.x, p.z, opp.x, opp.z, p.hitRadius + opp.radius);
-      if (hit) this.shieldReturnHit(p, opp, nx, nz, hit.x, hit.z);
-    }
-
-    const wall = segmentAnyHit(prevX, prevZ, p.x, p.z, 0.05);
-    if (wall) {
-      const hitX = prevX + (p.x - prevX) * wall.t;
-      const hitZ = prevZ + (p.z - prevZ) * wall.t;
-      this.dropProjectile(p, hitX, hitZ, 'wall');
-      return;
-    }
-
-    p.prevX = p.x;
-    p.prevY = p.y;
-    p.prevZ = p.z;
-
-    const newDist = Math.hypot(owner.x - p.x, owner.z - p.z);
-    const canCatch =
+    // 主人接盾：飞行一段时间后经过身边就接住（不会自动追踪回手）。
+    if (
       owner.alive &&
+      p.age >= F.catchDelay &&
       owner.weapon === 'none' &&
       !owner.attack &&
       !owner.dodge &&
       owner.pullElapsed === null &&
-      owner.stunTimer <= 0;
-
-    if (newDist <= shield.catchRadius) {
-      if (canCatch) {
-        owner.weapon = 'shield';
-        owner.ammo = 0;
-        owner.attackModeIndex = 0;
-        this.cancelGuard(owner);
-        p.alive = false;
-        this.events.push({
-          type: 'shieldCatch',
-          x: owner.x,
-          z: owner.z,
-          y: 1.25,
-          color: owner.accent,
-          sourceId: owner.id,
-        });
-      } else {
-        this.dropProjectile(p, p.x, p.z, 'catch_failed');
-      }
+      owner.stunTimer <= 0 &&
+      Math.hypot(owner.x - p.x, owner.z - p.z) <= F.catchRadius
+    ) {
+      owner.weapon = 'shield';
+      owner.ammo = 0;
+      owner.attackModeIndex = 0;
+      this.cancelGuard(owner);
+      p.alive = false;
+      this.events.push({ type: 'shieldCatch', x: owner.x, z: owner.z, y: 1.25, color: owner.accent, sourceId: owner.id });
       return;
     }
 
-    if (p.returnAge > 7) {
-      this.dropProjectile(p, p.x, p.z, 'timeout');
+    // 速度降到阈值以下：对手的格挡或攻击可以把盾击落。
+    if (p.speed < F.knockdownSpeed && this.shieldKnockdown(p)) return;
+  }
+
+  private shieldKnockdown(p: Projectile): boolean {
+    const F = TUNING.shield.flight;
+    for (const f of this.fighters) {
+      if (!f.alive) continue;
+      if (f.id === p.ownerId && p.age < 0.6) continue;
+      const dist = Math.hypot(f.x - p.x, f.z - p.z);
+      let reason: string | null = null;
+      // 格挡：举着格挡、盾牌在正前方且贴近。
+      if (f.guarding && dist < 0.95 + F.shieldRadius) {
+        const dot = (f.facingX * (p.x - f.x) + f.facingZ * (p.z - f.z)) / (dist || 1);
+        if (dot >= guardTuning(f.weapon).arcDot) reason = 'guard';
+      }
+      // 攻击：判定段内的武器线段碰到盾牌。
+      if (!reason && f.attack && attackPhase(f.attack.def, f.attack.elapsed) === 'active') {
+        const def = effectiveReachDef(f.attack.def, f.attack.reachBonus);
+        const aim = Math.atan2(f.attack.dirZ, f.attack.dirX);
+        const tip = weaponTipOffset(def, clamp((f.attack.elapsed - def.windup) / def.active, 0, 1), aim);
+        const seg = segmentCircleHit(f.x, f.z, f.x + tip[0], f.z + tip[1], p.x, p.z, def.bladeRadius + F.shieldRadius);
+        if (seg) reason = 'attack';
+      }
+      if (reason) {
+        this.events.push({ type: 'shieldKnockdown', x: p.x, z: p.z, y: p.y, color: f.accent, sourceId: f.id, reason });
+        this.dropProjectile(p, p.x, p.z, 'knockdown');
+        return true;
+      }
     }
+    return false;
   }
-
-  private shieldReturnHit(
-    p: Projectile,
-    target: Fighter,
-    dirX: number,
-    dirZ: number,
-    hx: number,
-    hz: number,
-  ): void {
-    if (!p.shield) return;
-    const result = this.applyHit(target, p.shield.returnDamage, {
-      incomingX: dirX,
-      incomingZ: dirZ,
-      hitStun: p.hitStun,
-      hitstop: p.hitstop,
-      knockback: true,
-      knockSpeed: p.shield.returnKnockback,
-      knockTime: 0.32,
-      sourceId: p.ownerId,
-      weapon: 'shield',
-      kind: 'thrown_shield',
-      interrupt: true,
-    });
-    if (result !== 'ignored') p.hitIds.add(target.id);
-    this.events.push({
-      type: 'shieldReturnHit',
-      x: hx,
-      z: hz,
-      y: 1.2,
-      color: p.color,
-      sourceId: p.ownerId,
-      targetId: target.id,
-      amount: p.shield.returnDamage,
-      blocked: result === 'blocked',
-    });
-  }
-
   private spawnPickup(weapon: WeaponId, ammo: number, x: number, z: number): void {
     if (weapon === 'none' || weapon === 'rope') return;
     const fixed = constrainFighter(x, z, 0.25);
@@ -1856,6 +1858,7 @@ export class Sim {
     }
     const td = def.throwDef;
     if (!td || (f.weapon === 'knives' && f.ammo <= 0)) return null;
+    if (td.mode === 'shield') return this.shieldPreview(f);
     const [dirX, dirZ] = this.aimDir(f);
     const [sx, sz] = this.throwOrigin(f, dirX, dirZ);
     const angle = (td.angleDeg * Math.PI) / 180;
@@ -1869,8 +1872,8 @@ export class Sim {
     let endX = sx;
     let endZ = sz;
     let endReason: ThrowPreview['endReason'] = 'range';
-    let mode: ThrowPreview['mode'] = td.mode === 'shield' ? (f.shieldMode === 'arc' ? 'shield-arc' : 'shield-ricochet') : td.mode === 'knife' ? 'knife' : 'normal';
-    let displayMode = td.mode === 'shield' ? (f.shieldMode === 'arc' ? '弧返' : '弹射') : td.mode === 'knife' ? '直线 · 不旋转' : '投掷';
+    const mode: ThrowPreview['mode'] = td.mode === 'knife' ? 'knife' : 'normal';
+    const displayMode = td.mode === 'knife' ? '直线 · 不旋转' : '投掷';
 
     for (let i = 1; i <= 480; i++) {
       const t = i / 60;
@@ -1884,14 +1887,14 @@ export class Sim {
         points.push({ x, y: 0.03, z, ratio });
         endX = x;
         endZ = z;
-        endReason = td.mode === 'shield' && f.shieldMode === 'arc' ? 'return' : 'ground';
+        endReason = 'ground';
         break;
       }
       if (travel >= td.maxRange) {
         points.push({ x, y: Math.max(0.03, y), z, ratio });
         endX = x;
         endZ = z;
-        endReason = td.mode === 'shield' && f.shieldMode === 'arc' ? 'return' : 'range';
+        endReason = 'range';
         break;
       }
       if (wall) {
@@ -1901,9 +1904,7 @@ export class Sim {
         points.push({ x: hx, y: Math.max(0.03, hy), z: hz, ratio });
         endX = hx;
         endZ = hz;
-        if (td.mode === 'shield') {
-          endReason = f.shieldMode === 'arc' ? (wall.kind === 'pillar' ? 'pillar' : 'wall') : 'bounce';
-        } else endReason = wall.kind === 'pillar' ? 'pillar' : 'wall';
+        endReason = wall.kind === 'pillar' ? 'pillar' : 'wall';
         break;
       }
       points.push({ x, y: Math.max(0.03, y), z, ratio });
@@ -1922,6 +1923,62 @@ export class Sim {
       returnPoints: [],
       mode,
       displayMode,
+      color: f.accent,
+    };
+  }
+
+  /** 掷盾瞄准预览：与实际飞行共用同一套积分（含墙面折射，不含对手）。 */
+  private shieldPreview(f: Fighter): ThrowPreview {
+    const mode = f.shieldMode;
+    const [dirX, dirZ] = this.aimDir(f);
+    const [sx, sz] = this.throwOrigin(f, dirX, dirZ);
+    const s: ShieldFlight = {
+      x: sx,
+      z: sz,
+      y: THROW_ORIGIN_Y,
+      dirX,
+      dirZ,
+      speed: shieldLaunchSpeed(mode),
+      travel: 0,
+      turnSide: TUNING.shield.arc.turnSide,
+      bounceCount: 0,
+    };
+    const F = TUNING.shield.flight;
+    const points: ThrowPreviewPoint[] = [];
+    let endReason: ThrowPreview['endReason'] = 'ground';
+    const dt = 1 / 60;
+    for (let i = 0; i < 480; i++) {
+      const step = advanceShield(s, mode, dt);
+      if (step.ny <= F.groundHeight || s.speed < F.minSpeed) break;
+      const wall = segmentAnyHit(s.x, s.z, step.nx, step.nz, 0.05);
+      if (wall) {
+        const hx = s.x + (step.nx - s.x) * wall.t;
+        const hz = s.z + (step.nz - s.z) * wall.t;
+        points.push({ x: hx, y: s.y, z: hz, ratio: shieldDamageRatio(s.speed) });
+        if (!canShieldBounce(s, mode)) {
+          endReason = wall.kind === 'pillar' ? 'pillar' : 'wall';
+          break;
+        }
+        s.x = hx;
+        s.z = hz;
+        s.dirX = step.ndx;
+        s.dirZ = step.ndz;
+        bounceShieldFlight(s, mode, wall.nx, wall.nz);
+        endReason = 'bounce';
+        continue;
+      }
+      commitShieldStep(s, step, dt);
+      points.push({ x: s.x, y: Math.max(0.03, s.y), z: s.z, ratio: shieldDamageRatio(s.speed) });
+    }
+    const last = points[points.length - 1] ?? { x: sx, z: sz, y: 0.1, ratio: 1 };
+    return {
+      points,
+      landingX: last.x,
+      landingZ: last.z,
+      endReason,
+      returnPoints: [],
+      mode: mode === 'arc' ? 'shield-arc' : 'shield-ricochet',
+      displayMode: mode === 'arc' ? '弧返' : '弹射',
       color: f.accent,
     };
   }

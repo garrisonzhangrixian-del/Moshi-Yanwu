@@ -36,20 +36,6 @@ export interface AttackDef {
   hitstop: number;
 }
 
-export interface ShieldReturnDef {
-  returnSpeed: number;
-  arcTurnRate: number;
-  ricochetTurnRate: number;
-  bounceDelay: number;
-  returnDamage: number;
-  returnKnockback: number;
-  catchRadius: number;
-  /** Straight-throw mode: bounces keep going for this long... */
-  bounceWindow?: number;
-  /** ...and stop after this many reflections. */
-  maxBounces?: number;
-}
-
 export type ThrowMode = 'normal' | 'shield' | 'knife' | 'rope';
 
 export interface ThrowDef {
@@ -68,7 +54,6 @@ export interface ThrowDef {
   spin: boolean;
   throwRecover: number;
   hitstop: number;
-  shieldReturn?: ShieldReturnDef;
 }
 
 export interface WeaponRatings {
@@ -89,7 +74,6 @@ export interface WeaponDef {
   /** Optional second melee mode, selected with F. */
   special?: AttackDef;
   throwDef?: ThrowDef;
-  shieldReturn?: ShieldReturnDef;
   guard?: boolean;
   ammo?: number;
   knifeCarrySpeeds?: number[];
@@ -174,7 +158,7 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       active: 0.1,
       recovery: 0.38,
       reach: 2.5,
-      arcDeg: 14,
+      arcDeg: 20,
       bladeStart: 0.42,
       bladeRadius: 0.16,
       swingDir: 1,
@@ -218,8 +202,8 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       windup: MELEE_WINDUP,
       active: 0.13,
       recovery: 0.48,
-      reach: 3.7,
-      arcDeg: 16,
+      reach: 3.3,
+      arcDeg: 13,
       bladeStart: 0.55,
       bladeRadius: 0.15,
       swingDir: 1,
@@ -240,8 +224,8 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       windup: MELEE_WINDUP,
       active: 0.17,
       recovery: 0.62,
-      reach: 2.85,
-      arcDeg: 158,
+      reach: 2.3,
+      arcDeg: 150,
       bladeStart: 0.55,
       bladeRadius: 0.18,
       swingDir: -1,
@@ -290,7 +274,7 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       bladeStart: 0.18,
       bladeRadius: 0.12,
       swingDir: 1,
-      damage: 9,
+      damage: 10,
       hitStun: 0.15,
       knockback: true,
       knockbackSpeed: 3,
@@ -410,17 +394,6 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       throwRecover: 0.28,
       hitstop: 0.06,
     },
-    shieldReturn: {
-      returnSpeed: 11.8,
-      arcTurnRate: 7.2,
-      ricochetTurnRate: 9.5,
-      bounceDelay: 0.22,
-      returnDamage: 12,
-      returnKnockback: 4.4,
-      catchRadius: 0.85,
-      bounceWindow: 0.85,
-      maxBounces: 3,
-    },
   },
 
   rope: {
@@ -460,7 +433,7 @@ export const WEAPON_DEFS: Record<WeaponId, WeaponDef> = {
       windup: MELEE_WINDUP,
       active: 0.2,
       recovery: 1.05,
-      reach: 6.4,
+      reach: 5.3,
       arcDeg: 16,
       bladeStart: 0.2,
       bladeRadius: 0.18,

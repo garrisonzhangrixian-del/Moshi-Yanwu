@@ -63,6 +63,20 @@ export function weaponTipOffset(def: AttackDef, activeProgress: number, aimAngle
   return [Math.cos(aimAngle) * e, Math.sin(aimAngle) * e];
 }
 
+/** 招式在判定段内末端的平均运动速度（米/秒）。 */
+export function attackTipSpeed(def: AttackDef): number {
+  const a = weaponTipOffset(def, 0, 0);
+  const b = weaponTipOffset(def, 1, 0);
+  const swept = attackIsSwept(def);
+  const path = swept ? ((def.arcDeg * Math.PI) / 180) * def.reach : Math.hypot(b[0] - a[0], b[1] - a[1]);
+  return path / Math.max(1e-6, def.active);
+}
+
+/** 绳刃长甩伸长后的有效招式（只改 reach）。 */
+export function effectiveReachDef(def: AttackDef, bonus: number): AttackDef {
+  return bonus > 0.001 ? { ...def, reach: def.reach + bonus } : def;
+}
+
 const exhaustedCache = new Map<AttackDef, AttackDef>();
 
 /**
